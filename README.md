@@ -1,31 +1,50 @@
 # Mac Tech 8
 
-Experimental native Apple Silicon porting research for **DOOM: The Dark Ages (id Tech 8)**, building on NightSightProductions' Recomp-Framework.
+Native Apple Silicon recompilation of **DOOM: The Dark Ages (id Tech 8)**, built on NightSightProductions' Recomp-Framework.
 
 ![DOOM Slayer — development capture](assets/screenshots/IMG_0667.png)
 
-## Project goals
+## Features
 
-- Native ARM64 execution on macOS through ahead-of-time recompilation.
-- A native Metal 4 rendering path, including hardware-accelerated ray tracing.
-- Improved CPU submission efficiency, shader translation and resource management.
-- A reproducible path toward playable performance on Apple Silicon.
+- Native ARM64 ahead-of-time recompilation.
+- Native Metal 4 rendering and hardware ray tracing.
+- Native Steam authentication, ownership checks and executable validation.
+- MetalFX temporal upscaling and Apple Silicon-specific optimizations.
 
-## Development status
+## Performance
 
-This branch is an experimental development branch, not a finished game port. The `mactech8-native-50fps` branch name identifies a performance-oriented development track; it is not a verified end-to-end gameplay benchmark. Native ARM64 Steam integration, including account authentication, game ownership verification and executable validation, is reported complete in the current development build. No public release or installation procedure is claimed here.
+Developer-reported results on an Apple M4 Pro with 24 GB unified memory:
 
-The primary development target is Apple Silicon macOS. Players must supply their own legally obtained game files. This is an independent, unofficial project and is not affiliated with id Software, Bethesda or Valve.
+| Milestone | Observed performance |
+| --- | ---: |
+| Early native gameplay | 4 FPS |
+| Renderer and submission optimizations | 27–34 FPS |
+| Recent native gameplay | 48–50 FPS |
+| Balanced upscaling | 53–54 FPS |
+
+Results vary by scene, settings and build. These are development measurements, not independent full-game benchmarks. The target is sustained 60 rendered FPS; experimental runs that skip required acceleration-structure updates are excluded.
+
+## Status and roadmap
+
+Playable development build; public beta packaging is in progress.
+
+- Further performance and stability improvements.
+- HDR, variable-rate shading and native MetalFX frame generation.
+- Enhanced controller and Force Touch trackpad haptics.
+
+Requires an Apple Silicon Mac and a legitimately owned copy of the game. Broader hardware compatibility is not yet established. This is an unofficial project, unaffiliated with id Software, Bethesda or Valve.
+
+[Releases](https://github.com/Z3r0Glitch22/MacTech-8-Recomp/releases) · [Issues](https://github.com/Z3r0Glitch22/MacTech-8-Recomp/issues)
 
 ## Development captures
 
 ![DOOM: The Dark Ages title screen](assets/screenshots/IMG_2672.jpeg)
 
-*Photograph of the title screen showing 51 FPS at the time of capture; not a gameplay benchmark.*
+*Title screen — 51 FPS observed.*
 
 ![In-game rendering capture](assets/screenshots/IMG_2671.jpeg)
 
-*In-game development capture. Performance varies by scene and build.*
+*Gameplay development capture.*
 
 ## Upstream framework
 
