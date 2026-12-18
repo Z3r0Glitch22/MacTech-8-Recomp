@@ -13,6 +13,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <fnmatch.h>
 #include <math.h>
 #include <pthread.h>
@@ -1459,4 +1460,34 @@ API(time, _ftime64) {
     wr16(A0 + TIMEB_MILLITM, (uint16_t)(now.tv_usec / 1000));
     wr16(A0 + TIMEB_TIMEZONE, (uint16_t)(int16_t)(-local.tm_gmtoff / 60 + (local.tm_isdst > 0 ? 60 : 0)));
     wr16(A0 + TIMEB_DSTFLAG, (uint16_t)(local.tm_isdst > 0));
+}
+
+// ---------------- legacy msvcrt.dll aliases ----------------
+// Some third-party plugins shipped with games resolve the pre-2015 C runtime dynamically
+// (LoadLibrary("msvcrt.dll") + GetProcAddress("calloc")) and call through the returned pointers.
+void I_msvcrt_dll_malloc(CPU *c) { I_api_ms_win_crt_heap_l1_1_0_dll_malloc(c); }
+void I_msvcrt_dll_calloc(CPU *c) { I_api_ms_win_crt_heap_l1_1_0_dll_calloc(c); }
+void I_msvcrt_dll_realloc(CPU *c) { I_api_ms_win_crt_heap_l1_1_0_dll_realloc(c); }
+void I_msvcrt_dll_free(CPU *c) { I_api_ms_win_crt_heap_l1_1_0_dll_free(c); }
+void I_msvcrt_dll_memcpy(CPU *c) { RET(G(memcpy(PTR(A0), PTR(A1), (size_t)A2))); }
+void I_msvcrt_dll_memmove(CPU *c) { RET(G(memmove(PTR(A0), PTR(A1), (size_t)A2))); }
+void I_msvcrt_dll_memset(CPU *c) { RET(G(memset(PTR(A0), (int)A1, (size_t)A2))); }
+void I_msvcrt_dll_memcmp(CPU *c) { RET((uint32_t)memcmp(PTR(A0), PTR(A1), (size_t)A2)); }
+void I_msvcrt_dll_strlen(CPU *c) { RET(strlen(PTR(A0))); }
+void I_msvcrt_dll_strcmp(CPU *c) { RET((uint32_t)strcmp(PTR(A0), PTR(A1))); }
+void I_msvcrt_dll_vsprintf(CPU *c) {
+    size_t length = 0;
+    if (!A0 || !A1) {
+        RET((uint32_t)-1);
+        return;
+    }
+    void *text = ucrt_format(0, 0, PTR(A1), A2, &length);
+    if (!text || length > INT_MAX) {
+        free(text);
+        RET((uint32_t)-1);
+        return;
+    }
+    memcpy(PTR(A0), text, length + 1);
+    free(text);
+    RET((uint32_t)length);
 }

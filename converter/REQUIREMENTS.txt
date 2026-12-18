@@ -1,0 +1,19 @@
+System requirements
+===================
+- Apple Silicon Mac (arm64). Apple M4 Pro / 24 GB unified memory or better recommended; an Apple Silicon Mac
+  with hardware ray tracing support (M3/M4 family or newer) is required for the native Metal 4 renderer.
+- macOS 26 or newer (macOS 27 tested). Metal 4 and MetalFX are required.
+- Full Xcode installation with the macOS SDK and Metal shader compiler (xcrun metal), plus Xcode Command Line
+  Tools. Xcode 26 and newer ship the Metal compiler as a separate Metal Toolchain component; install it from
+  Xcode > Settings > Components or with: xcodebuild -downloadComponent MetalToolchain
+  Verify with: xcode-select -p and xcrun --sdk macosx metal --version
+- Python 3 with capstone==5.0.6 and lief==0.16.6 (the converter can create a local .venv and pip-install
+  them on first use; network access is needed for that step unless MT8_PYTHON points to an interpreter that
+  already has them).
+- Steam for Mac, signed in, with a legitimately owned installation of DOOM: The Dark Ages (Steam app ID
+  3017860, build 27066359 supported; executable SHA-256
+  80ae52b96b0060122a8b4ea402490b838e5b791c5d5d2f161d970556e3d86d6f, bink2w64.dll SHA-256
+  87ded62da5cedb9083016833dc7149af1f4c14aeebc25d91f3ea60ce7130e338).
+- Free disk space: at least 10 GB for generated C source, objects, captured shaders, the payload dump and the
+  converted app (about 6 GB in practice; more headroom recommended).
+- The converted app needs the Steam client running for ownership verification and online sign-in services.

@@ -1,0 +1,16 @@
+Installation
+============
+1. Open MacTech8Converter-1.0.0-arm64.dmg.
+2. Drag "Mac Tech 8 Converter.app" to Applications (or run it directly from the mounted DMG).
+3. This release candidate is ad-hoc signed only (no Apple Developer ID and no notarization are configured).
+   On first launch macOS Gatekeeper may block it: right-click the app and choose Open, or allow it in
+   System Settings > Privacy & Security > Open Anyway.
+4. Launch the converter, confirm the auto-detected game folder (or choose the folder containing
+   DOOMTheDarkAges.exe), select Native Metal 4, and click Convert.
+5. When the app is built, click Launch Game.
+
+The DMG checksum is in MacTech8Converter-1.0.0-arm64.dmg.sha256. Verify with:
+  shasum -a 256 MacTech8Converter-1.0.0-arm64.dmg
+
+No game installation files are included in the DMG. The converter only reads your local installation and
+writes generated code/app output under ~/Library/Application Support/MacTech8/Converter.

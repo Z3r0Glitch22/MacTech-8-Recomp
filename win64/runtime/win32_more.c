@@ -876,12 +876,8 @@ void I_advapi32_dll_AllocateLocallyUniqueId(CPU *c) {
     RET(1);
 }
 // there is no registry to write
-void I_advapi32_dll_RegCreateKeyExW(CPU *c) {
-    RET(ERROR_ACCESS_DENIED);
-}
-void I_advapi32_dll_RegSetValueExW(CPU *c) {
-    RET(ERROR_ACCESS_DENIED);
-}
+
+
 void I_advapi32_dll_RegisterEventSourceW(CPU *c) {
     RET(0);
 }
@@ -1075,7 +1071,7 @@ void I_setupapi_dll_CM_Get_Device_IDW(CPU *c) {
 #define TIMING_VERTICAL_ACTIVE_HIGH 7
 #define EDID_MAX_ACTIVE_PIXELS 4095
 // RegEnumValueW(key, index, name, &name length, reserved, &type, data, &data size): the monitor's key has "EDID"
-void I_advapi32_dll_RegEnumValueW(CPU *c) {
+void win32more_RegEnumValueW(CPU *c) {
     uint64_t name = A2;
     uint64_t name_length_pointer = A3;
     uint64_t type_pointer = AN(5);

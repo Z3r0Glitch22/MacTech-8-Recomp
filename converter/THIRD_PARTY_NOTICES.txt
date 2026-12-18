@@ -1,0 +1,13 @@
+Third-party notices
+===================
+- Recomp-Framework: MIT License (see the repository LICENSE and embedded framework/LICENSE).
+- MoltenVK strict Metal 4 capture library (preserved from the Mac Tech 8 project): Apache License 2.0; the
+  license text is included at framework/profiles/doom-the-dark-ages/vendor/LICENSE-MoltenVK.txt. Used only to
+  run the local SPIR-V capture pass on the user's own installation.
+- SPIRV-Cross-Metal4RT CLI: derived from SPIRV-Cross (Apache License 2.0); includes local Metal 4 ray-tracing
+  pipeline emulation and int64 atomic lock-table patches. Binary is included as a build tool; no game data is
+  included.
+- SIMDe headers (win64/tools/mt8/simde): MIT License (COPYING at win64/tools/mt8/simde-COPYING).
+- Bink and Steam SDK interfaces are only referenced by the runtime/translation tooling; no Bink, Steamworks,
+  or game binaries/assets are distributed in this DMG.
+- Metal, MetalFX, QuartzCore, AppKit, Foundation and CryptoKit are Apple system frameworks.

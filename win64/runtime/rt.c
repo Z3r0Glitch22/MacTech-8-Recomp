@@ -141,6 +141,9 @@ gfn rt_find_func(uint64_t address) {
 }
 
 int (*rt_unknown_call)(CPU *c, uint64_t target);
+// A translated image the guest mapped itself (Steam DRM payload): the hook verifies and adopts its module, after
+// which the call target resolves like any other translated function.
+int (*rt_unknown_target_hook)(CPU *c, uint64_t target);
 void call_ind_slow(CPU *c, uint64_t target) {
     if (target >= HOSTFN_BASE && target < HOSTFN_BASE + 16ull * host_function_count) {
         // native function: cdecl-like, the caller's return address is still on the guest stack
@@ -149,6 +152,8 @@ void call_ind_slow(CPU *c, uint64_t target) {
         return;
     }
     gfn function = rt_find_func(target);
+    if (!function && rt_unknown_target_hook && rt_unknown_target_hook(c, target))
+        function = rt_find_func(target);
     if (function) {
         function(c);
         return;
@@ -491,6 +496,21 @@ const GModule *rt_find_module(const char *base_name) {
         if (!strcmp(modules[i]->name, base_name))
             return modules[i];
     return NULL;
+}
+const GModule *rt_module_by_name(const char *name) {
+    return rt_find_module(name);
+}
+int rt_module_adopt(const GModule *module) {
+    for (int i = 0; i < module_count; i++)
+        if (modules[i] == module) {
+            if (!module_loaded[i]) {
+                module_loaded[i] = 1;
+                rt_log("[rt] adopted guest-mapped image %s at 0x%llx (%d functions)\n", module->name,
+                       (unsigned long long)module->base, module->nfuncs);
+            }
+            return 1;
+        }
+    return 0;
 }
 const GModule *rt_module_at(uint64_t address) {   // the loaded DLL containing the address (or with it as base)
     for (int i = 0; i < module_count; i++)

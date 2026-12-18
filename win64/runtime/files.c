@@ -25,6 +25,13 @@
 #include <unistd.h>
 #include <copyfile.h>
 
+static int file_trace(void) {
+    static int t = -1;
+    if (t < 0)
+        t = getenv("MT8_TRACE_FILES") != NULL;
+    return t;
+}
+
 #define INVALID_HANDLE 0xFFFFFFFFFFFFFFFFull
 #define GENERIC_READ 0x80000000u
 #define GENERIC_WRITE 0x40000000u
@@ -214,6 +221,38 @@ static void ci_resolve(char *path, size_t root_length) {
     }
 }
 
+// Valve's Steam DRM payload opens the client file named by GetModuleFileName for the module that exports
+// CreateInterface. The native bridge reports Valve's genuine legacycompat/steamclient64.dll there, which is the file
+// the payload verifies; this resolves that Windows path to the file Steam for Mac actually ships.
+static const char *steam_client64_win(void) {
+    const char *env = getenv("MT8_STEAM_CLIENT64_WIN");
+    return env && *env ? env : "C:\\Program Files (x86)\\Steam\\steamclient64.dll";
+}
+static int win_path_equal(const char *a, const char *b) {
+    for (;; a++, b++) {
+        char x = *a == '/' ? '\\' : *a;
+        char y = *b == '/' ? '\\' : *b;
+        if (x >= 'A' && x <= 'Z')
+            x += 32;
+        if (y >= 'A' && y <= 'Z')
+            y += 32;
+        if (x != y)
+            return 0;
+        if (!x)
+            return 1;
+    }
+}
+static char *steam_client64_host_path(void) {
+    const char *env = getenv("MT8_STEAM_CLIENT64_HOST");
+    if (env && *env)
+        return strdup(env);
+    char path[PATH_MAX];
+    snprintf(path, sizeof path,
+             "%s/Library/Application Support/Steam/Steam.AppBundle/Steam/Contents/MacOS/legacycompat/steamclient64.dll",
+             getenv("HOME") ? getenv("HOME") : "");
+    return strdup(path);
+}
+
 // Guest path -> malloc'd host path, or NULL with the last error set.
 static char *host_path(const char *win) {
     pthread_once(&paths_once, paths_init);
@@ -227,6 +266,8 @@ static char *host_path(const char *win) {
         return strdup("/dev/stdout");
     if (!strcasecmp(win, "CONIN$"))
         return strdup("/dev/stdin");
+    if (win_path_equal(win, steam_client64_win()))
+        return steam_client64_host_path();
     char full[4096];
     if (!win_full(win, full, sizeof full)) {
         set_last_error(ERR_FILENAME_TOO_LONG);
@@ -408,7 +449,7 @@ static int fd_of(uint64_t handle, HObj **object_out) {
 }
 
 // CreateFile(name, access, share, sec, disposition, flags, template)
-static void create_file(CPU *c, int wide) {
+static void create_file_impl(CPU *c, int wide) {
     char *win = arg_str(A0, wide);
     uint32_t access = (uint32_t)A1;
     uint32_t disposition = (uint32_t)AN(4);
@@ -481,11 +522,24 @@ fail:
     free(win);
     RET(INVALID_HANDLE);
 }
+static void create_file_traced(CPU *c, int wide) {
+    const char *path = A0 ? (wide ? NULL : (const char *)PTR(A0)) : NULL;
+    char *utf8 = NULL;
+    if (wide && A0)
+        utf8 = w16_to_utf8(PTR(A0));
+    if (file_trace())
+        rt_log("[file] CreateFile%s(\"%s\", access=%x disp=%u flags=%llx)\n", wide ? "W" : "A",
+               utf8 ? utf8 : path ? path : "", (unsigned)A1, (unsigned)AN(4), (unsigned long long)AN(5));
+    create_file_impl(c, wide);
+    if (file_trace())
+        rt_log("[file]   -> %llx err=%u\n", (unsigned long long)c->rax, get_last_error());
+    free(utf8);
+}
 void I_kernel32_dll_CreateFileA(CPU *c) {
-    create_file(c, 0);
+    create_file_traced(c, 0);
 }
 void I_kernel32_dll_CreateFileW(CPU *c) {
-    create_file(c, 1);
+    create_file_traced(c, 1);
 }
 
 // full transfer (regular files); one call for terminals/pipes. offset < 0: use the file position.
@@ -577,6 +631,9 @@ static void rw_file(CPU *c, int is_write) {
 }
 void I_kernel32_dll_ReadFile(CPU *c) {
     rw_file(c, 0);
+    if (file_trace())
+        rt_log("[file] ReadFile(h=%llx, buf=%llx, n=%u) -> %llx err=%u\n", (unsigned long long)A0,
+               (unsigned long long)A1, (unsigned)A2, (unsigned long long)c->rax, get_last_error());
 }
 void I_kernel32_dll_WriteFile(CPU *c) {
     rw_file(c, 1);
@@ -691,6 +748,9 @@ void I_kernel32_dll_SetFilePointerEx(CPU *c) {
     }
     if (A2)
         wr64(A2, (uint64_t)position);
+    if (file_trace())
+        rt_log("[file] SetFilePointerEx(h=%llx, dist=%lld, method=%u) -> %lld\n", (unsigned long long)A0,
+               (long long)(int64_t)A1, (unsigned)A3, (long long)position);
     RET(1);
 }
 void I_kernel32_dll_GetFileSize(CPU *c) {
@@ -704,6 +764,8 @@ void I_kernel32_dll_GetFileSize(CPU *c) {
     if (A1)
         wr32(A1, (uint32_t)((uint64_t)st.st_size >> 32));
     set_last_error(0);
+    if (file_trace())
+        rt_log("[file] GetFileSize(h=%llx) -> %llu\n", (unsigned long long)A0, (unsigned long long)st.st_size);
     RET((uint32_t)st.st_size);
 }
 void I_kernel32_dll_GetFileSizeEx(CPU *c) {

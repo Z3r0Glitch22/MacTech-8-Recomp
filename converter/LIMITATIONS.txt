@@ -1,0 +1,36 @@
+Known limitations (release candidate)
+=====================================
+- This is a prerelease release candidate, not a stable release.
+- Signing: the converter app and the app it produces are ad-hoc signed only. No Apple Developer ID signing or
+  notarization is configured; Gatekeeper may require right-click > Open or Open Anyway on first launch.
+- Renderer backend: Native Metal 4 is the default. The original Vulkan/KosmicKrisp path remains selectable with
+  RT_GRAPHICS=kosmickrisp (or MT8_RENDERER_MODE=historical / MT8_NATIVE_GUEST=0), but the KosmicKrisp driver is not
+  bundled and must be installed separately.
+- Graphics features not included or claimed: native HDR output, variable-rate shading (VRS), settings-menu MetalFX
+  provider controls, and MetalFX frame generation. Rendered frames per second are distinct from display refresh
+  rate; no interpolated/generated frames are produced. The FSR/MetalFX temporal upscaler is the preserved MetalFX
+  path (FSR Balanced was validated when selected in-game; the default profile setting is the engine default).
+- Static BLAS caching: animated/transformed geometry is written by a guest compute shader (shader binding
+  04b909310aa051c0 set 1 binding 3), so conservative BLAS rebuilds are required for correctness. The automatic
+  shader step writes a conservative ssbo.txt marking every buffer binding potentially written; the guest driver
+  refuses to start with static BLAS caching if neither ssbo_writes.txt nor ssbo.txt is present/valid.
+  Refined write tracking (the preserved 585-entry ssbo_writes.txt) can be supplied manually as an optimization.
+- Memory/performance: the preserved checkpoint's memory-stabilization work is included (placement-heap image
+  aliasing, lazy buffers/commands, bounded TLAS aux, completion-safe AS retirement). In longer gameplay streaming
+  on a 24 GB M4 Pro, tracked Metal allocation reached about 11.5 GB with about 5.8k live acceleration structures
+  (~2.1 GB); this is within unified memory on the test machine but leaves limited headroom. Heavy command-cache
+  entries and a portion of Metal allocation not attributed to tracked buffers/images/acceleration structures were
+  still under investigation in the preserved snapshot.
+- Validation scope: automated launch, Steam auth/ownership, native Metal 4 rendering, ray tracing, MetalFX
+  upscaling (when selected), gameplay entry from an existing save, autosave writing and a multi-minute stability
+  sample were validated. Exhaustive full-game long soak, every level/transition, manual save-slot management and
+  every input device were not exhaustively exercised.
+- Shader generation: conversion runs a local Vulkan capture pass with the bundled MoltenVK strict Metal 4 library
+  and compiles shaders with Xcode's Metal Toolchain (Xcode 26+ may require installing the MetalToolchain component).
+  The historical capture library is a preserved development library and can occasionally crash during startup;
+  the converter retries once automatically. Captured shaders, the extracted Steam DRM payload dump, translated
+  payload C and generated AOT libraries stay local to the user's build workspace and are not distributed.
+- Steam: the Steam client must be running and signed in to the account that owns DOOM: The Dark Ages for both
+  conversion (payload extraction/ownership check) and gameplay. Online sign-in services are required by the game.
+- Tested on macOS 27.2 / Xcode 27.2 / Apple M4 Pro (24 GB). macOS 26+ and an Apple Silicon GPU with hardware ray
+  tracing (M3/M4 family or newer) are required for Native Metal 4.

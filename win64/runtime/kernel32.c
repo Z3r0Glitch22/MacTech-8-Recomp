@@ -437,6 +437,11 @@ static Region *region_of(uint64_t address) {
             return &regions[i];
     return NULL;
 }
+// Strongly overridden by a generated PayloadAdopt.c when the game maps a translated image itself.
+__attribute__((weak)) uint64_t rt_anon_image_base(uint64_t size) {
+    (void)size;
+    return 0;
+}
 void I_kernel32_dll_VirtualAlloc(CPU *c) {
     uint64_t addr = A0;
     uint64_t size = (A1 + 0xFFF) & ~0xFFFull;
@@ -444,6 +449,22 @@ void I_kernel32_dll_VirtualAlloc(CPU *c) {
     if (addr && !(type & MEM_RESERVE)) {   // commit inside an earlier reservation: already readable/writable
         RET(addr & ~0xFFFull);
         return;
+    }
+    if (!addr && (type & MEM_RESERVE)) {   // a translated image the guest loads itself must land where it was translated
+        uint64_t fixed = rt_anon_image_base(size);
+        if (fixed) {
+            void *reservation = mmap(PTR(fixed), size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (reservation != MAP_FAILED && G(reservation) == fixed) {
+                pthread_mutex_lock(&regions_mutex);
+                if (region_count < 65536)
+                    regions[region_count++] = (Region){ fixed, size };
+                pthread_mutex_unlock(&regions_mutex);
+                RET(fixed);
+                return;
+            }
+            if (reservation != MAP_FAILED)
+                munmap(reservation, size);
+        }
     }
     if (addr)
         addr &= ~0xFFFFull;   // reservations start on the 64 KB allocation granularity
@@ -529,7 +550,31 @@ void I_kernel32_dll_VirtualFree(CPU *c) {
         mmap(PTR(lo), hi - lo, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
     RET(1);
 }
+// Development/conversion aid: MT8_DUMP_PROTECT_REGION=<file> writes the reservation holding the first VirtualProtect'd
+// address (a manually mapped image, e.g. the Steam DRM payload, fully relocated and import-resolved) for offline
+// translation during conversion. The dumped image stays local to the user's build workspace.
+static void dump_region_once(uint64_t address) {
+    static int done;
+    const char *path = getenv("MT8_DUMP_PROTECT_REGION");
+    if (!path || done)
+        return;
+    pthread_mutex_lock(&regions_mutex);
+    Region *region = region_of(address);
+    Region saved = region ? *region : (Region){ 0, 0 };
+    pthread_mutex_unlock(&regions_mutex);
+    if (!saved.size)
+        return;
+    done = 1;
+    FILE *file = fopen(path, "wb");
+    if (!file)
+        return;
+    fwrite(PTR(saved.base), 1, saved.size, file);
+    fclose(file);
+    rt_log("[vm] dumped region %llx size %llx to %s\n", (unsigned long long)saved.base, (unsigned long long)saved.size,
+           path);
+}
 void I_kernel32_dll_VirtualProtect(CPU *c) {
+    dump_region_once(A0);
     if (A3)
         wr32(A3, PAGE_READWRITE);   // the old protection
     RET(1);
@@ -1406,6 +1451,15 @@ void I_kernel32_dll_LCMapStringEx(CPU *c) {
 // path of a module handle: the exe, a translated DLL (next to it), or a pseudo system DLL
 static const char *module_name(uint64_t module);
 static void module_path(uint64_t module, char *out, size_t size) {
+    extern int rt_is_steamclient_handle(uint64_t handle);
+    extern const char *rt_steamclient_path(void);
+    if (module && rt_is_steamclient_handle(module)) {   // genuine Windows header image of the native Steam client bridge
+        snprintf(out, size, "%s", rt_steamclient_path());
+        for (char *cursor = out; *cursor; cursor++)
+            if (*cursor == '/')
+                *cursor = '\\';
+        return;
+    }
     const GModule *translated = module ? rt_module_at(module) : NULL;
     const char *system_dll = module ? module_name(module) : NULL;
     if (translated)
@@ -1449,21 +1503,21 @@ void I_kernel32_dll_GetModuleFileNameA(CPU *c) {
 // GetProcAddress(module, "Name") -> I_<dll>_dll_<Name>, looked up with dlsym in this executable.
 #include <dlfcn.h>
 #include <ctype.h>
+#include <signal.h>
 #define ERROR_MOD_NOT_FOUND 126
 #define ERROR_PROC_NOT_FOUND 127
 #define ERROR_DLL_INIT_FAILED 1114
 #define PSEUDO_MOD_BASE 0x7FE000000000ull
 #define PSEUDO_MOD_STRIDE 0x10000   // pseudo module i + 1 is at PSEUDO_MOD_BASE + (i + 1) * PSEUDO_MOD_STRIDE
 // cchromaeditorlibrary: the Razer Chroma plugin a game ships, whose every export reports "not initialized"
-static const char *known_dlls[] = { "kernel32",  "kernelbase", "ntdll",     "user32",      "gdi32",
-                                    "advapi32",  "shell32",    "ole32",     "oleaut32",    "shlwapi",
-                                    "winmm",     "xinput1_4",  "xinput1_3", "xinput9_1_0", "xaudio2_9",
-                                    "xaudio2_8", "xaudio2_7",  "dinput8",   "vulkan-1",    "bcrypt",
-                                    "dbghelp",   "uxtheme",    "dwmapi",    "imm32",       "setupapi",
-                                    "ws2_32",    "wsock32",    "winhttp",   "iphlpapi",    "steam_api64",
-                                    "bink2w64",  "version",    "powrprof",  "combase",     "cchromaeditorlibrary",
-                                    "pdh",       "security",   "secur32",   "sspicli",     "mmdevapi",
-                                    NULL };
+static const char *known_dlls[] = { "kernel32", "kernelbase", "ntdll", "user32", "gdi32", "advapi32",
+    "shell32", "ole32", "oleaut32", "shlwapi", "winmm", "xinput1_4", "xinput1_3", "xinput9_1_0", "xaudio2_9",
+    "xaudio2_8", "xaudio2_7", "dinput8", "vulkan-1", "bcrypt", "dbghelp", "uxtheme", "dwmapi", "imm32",
+    "setupapi", "ws2_32", "wsock32", "winhttp", "iphlpapi", "steam_api64", "bink2w64", "version", "powrprof",
+    "combase", "cchromaeditorlibrary", "pdh", "security", "secur32", "sspicli", "mmdevapi", "msvcrt",
+    "comctl32", "psapi", "mswsock", "imagehlp", "crypt32", "userenv", "wtsapi32", "shcore", "wintrust",
+    "netapi32", "mpr", "dwrite", "comdlg32", "msimg32", "opengl32", "wininet", "uiautomationcore", "d3d9",
+    "bcryptprimitives", NULL };
 static void dll_base(const char *name, char *out, size_t size) {
     // "C:\x\KERNEL32.DLL" -> "kernel32"; api-ms-win-core-* -> kernel32
     const char *file_name = name;
@@ -1482,12 +1536,63 @@ static void dll_base(const char *name, char *out, size_t size) {
     if (!strcmp(out, "xaudio2_9redist"))
         snprintf(out, size, "xaudio2_9");   // the redistributable copy games ship
 }
+// A system DLL's module handle points at a real (minimal) PE image, like Wine's builtin placeholders: MZ/PE headers,
+// no sections, empty import and export directories. Code that inspects a module it was handed (import-table hooking,
+// version checks, export walking) then finds a well-formed, empty image instead of unmapped memory. Calls still go
+// to our shims.
+static void ensure_pseudo_pe(uint64_t handle) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static uint64_t done[64];
+    pthread_mutex_lock(&lock);
+    for (int i = 0; i < 64; i++) {
+        if (done[i] == handle) {
+            pthread_mutex_unlock(&lock);
+            return;
+        }
+        if (!done[i]) {
+            done[i] = handle;
+            break;
+        }
+    }
+    void *memory = mmap(PTR(handle), 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (memory != PTR(handle)) {
+        if (memory != MAP_FAILED)
+            munmap(memory, 0x1000);
+        pthread_mutex_unlock(&lock);
+        return;
+    }
+    uint8_t *bytes = memory;
+    bytes[0] = 'M';
+    bytes[1] = 'Z';
+    *(uint32_t *)(bytes + 0x3c) = 0x40;
+    uint8_t *nt = bytes + 0x40;
+    memcpy(nt, "PE\0\0", 4);
+    *(uint16_t *)(nt + 4) = 0x8664;   // AMD64
+    *(uint16_t *)(nt + 20) = 0xF0;    // optional header size
+    *(uint16_t *)(nt + 22) = 0x2022;  // executable image | large address aware | DLL
+    uint8_t *optional = nt + 24;
+    *(uint16_t *)optional = 0x20b;                 // PE32+
+    *(uint64_t *)(optional + 24) = handle;         // image base
+    *(uint32_t *)(optional + 32) = 0x1000;         // section alignment
+    *(uint32_t *)(optional + 36) = 0x200;          // file alignment
+    *(uint16_t *)(optional + 40) = 6;              // OS version
+    *(uint16_t *)(optional + 48) = 6;              // subsystem version
+    *(uint32_t *)(optional + 56) = 0x1000;         // size of image
+    *(uint32_t *)(optional + 60) = 0x200;          // size of headers
+    *(uint16_t *)(optional + 68) = 3;              // console subsystem
+    *(uint32_t *)(optional + 108) = 16;            // number of data directories
+    mprotect(memory, 0x1000, PROT_READ);
+    pthread_mutex_unlock(&lock);
+}
 static uint64_t pseudo_module(const char *name) {
     char base_name[128];
     dll_base(name, base_name, sizeof base_name);
     for (int i = 0; known_dlls[i]; i++)
-        if (!strcmp(known_dlls[i], base_name))
-            return PSEUDO_MOD_BASE + (uint64_t)PSEUDO_MOD_STRIDE * (i + 1);
+        if (!strcmp(known_dlls[i], base_name)) {
+            uint64_t handle = PSEUDO_MOD_BASE + (uint64_t)PSEUDO_MOD_STRIDE * (i + 1);
+            ensure_pseudo_pe(handle);
+            return handle;
+        }
     rt_log("[win32] LoadLibrary(%s) -> not available\n", name);
     set_last_error(ERROR_MOD_NOT_FOUND);
     return 0;
@@ -1537,10 +1642,25 @@ static uint64_t load_library(CPU *c, const char *name) {
         set_last_error(ERROR_MOD_NOT_FOUND);
         return 0;
     }
+    if (strstr(name, "steamclient") && (strstr(name, ".dylib") || getenv("MT8_STEAM_NATIVE"))) {
+        // The host's native Steam client, wrapped as the Windows steamclient64.dll module the DRM payload expects.
+        extern uint64_t rt_steamclient_load(const char *path);
+        uint64_t handle = rt_steamclient_load(name);
+        if (!handle)
+            set_last_error(ERROR_MOD_NOT_FOUND);
+        return handle;
+    }
     uint64_t module = real_module(c, name, 1);
     return module ? module : pseudo_module(name);
 }
 static uint64_t module_handle(CPU *c, const char *name) {
+    if (strstr(name, "steamclient") && (strstr(name, ".dylib") || getenv("MT8_STEAM_NATIVE"))) {
+        extern uint64_t rt_steamclient_loaded(void);
+        uint64_t handle = rt_steamclient_loaded();
+        if (!handle)
+            set_last_error(ERROR_MOD_NOT_FOUND);
+        return handle;
+    }
     uint64_t module = real_module(c, name, 0);
     if (module)
         return module;
@@ -1575,6 +1695,10 @@ void I_kernel32_dll_LoadLibraryExW(CPU *c) {
 void I_kernel32_dll_LoadLibraryExA(CPU *c) {
     RET(load_library(c, PTR(A0)));
 }
+// File APIs use the ANSI code page unless SetFileApisToOEM was called (it is not implemented: ANSI always).
+void I_kernel32_dll_AreFileApisANSI(CPU *c) {
+    RET(1);
+}
 void I_kernel32_dll_GetModuleHandleW(CPU *c) {
     if (!A0) {
         RET(gimage_base);
@@ -1594,6 +1718,12 @@ void I_kernel32_dll_GetModuleHandleExW(CPU *c) {
         const GModule *module = rt_module_at(A1);
         if (module)
             module_base = module->base;
+        else {
+            extern uint64_t rt_steamclient_fn_module(uint64_t function);
+            uint64_t steamclient_module = rt_steamclient_fn_module(A1);
+            if (steamclient_module)
+                module_base = steamclient_module;
+        }
     } else if (A1) {
         char *name = w16_to_utf8(PTR(A1));
         module_base = module_handle(c, name);
@@ -1610,6 +1740,21 @@ static void chroma_stub(CPU *c) {   // FALSE / RZRESULT 0 / NULL, depending on t
     RET(0);
 }
 void I_kernel32_dll_GetProcAddress(CPU *c) {
+    if (getenv("MT8_TRACE_API"))
+        rt_log("[gpa] GetProcAddress(%llx, %s) fn=%llx ret=%llx\n", (unsigned long long)A0,
+               A1 >> 16 ? (const char *)PTR(A1) : "#ordinal", (unsigned long long)c->fn, (unsigned long long)rd64(c->rsp));
+    extern int rt_is_steamclient_handle(uint64_t handle);
+    extern uint64_t rt_steamclient_proc(uint64_t handle, const char *name);
+    if (rt_is_steamclient_handle(A0)) {
+        uint64_t function = (A1 >> 16) ? rt_steamclient_proc(A0, (const char *)PTR(A1)) : 0;
+        if (!function) {
+            rt_log("[win32] GetProcAddress(steamclient, %s) -> not exported\n",
+                   A1 >> 16 ? (const char *)PTR(A1) : "#ordinal");
+            set_last_error(ERROR_PROC_NOT_FOUND);
+        }
+        RET(function);
+        return;
+    }
     const GModule *translated = rt_module_at(A0);
     if (translated && A0 == translated->base) {   // translated DLL: its own export table
         uint64_t address = rt_module_export(A0, A1);
@@ -2128,6 +2273,132 @@ void I_kernel32_dll_MapViewOfFileEx(CPU *c) {
 void I_kernel32_dll_UnmapViewOfFile(CPU *c) {   // the memory belongs to the mapping (freed when it closes)
     RET(1);
 }
+// OpenFileMappingA/W(access, inherit, name): open an existing named mapping of this process; real errors otherwise.
+static void open_mapping(CPU *c, char *name) {
+    if (!name) {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        RET(0);
+        return;
+    }
+    uint64_t handle = 0;
+    pthread_mutex_lock(&mappings_mutex);
+    for (int i = 0; i < MAX_NAMED_MAPPINGS && !handle; i++) {
+        if (!named_maps[i].handle || strcmp(named_maps[i].name, name))
+            continue;
+        HObj *object = h_get(named_maps[i].handle);
+        if (object && object->close == mapping_close) {
+            object->refs++;
+            handle = named_maps[i].handle;
+        }
+    }
+    pthread_mutex_unlock(&mappings_mutex);
+    set_last_error(handle ? 0 : 2);   // ERROR_FILE_NOT_FOUND
+    RET(handle);
+}
+void I_kernel32_dll_OpenFileMappingA(CPU *c) {
+    open_mapping(c, A2 ? (char *)PTR(A2) : NULL);
+}
+void I_kernel32_dll_OpenFileMappingW(CPU *c) {
+    char *name = A2 ? w16_to_utf8(PTR(A2)) : NULL;
+    open_mapping(c, name);
+    free(name);
+}
+// Named mutexes/semaphores are not tracked by name (CreateMutex/CreateSemaphore ignore it), so nothing can be opened.
+void I_kernel32_dll_OpenMutexA(CPU *c) {
+    set_last_error(A2 ? 2 : 87);
+    RET(0);
+}
+void I_kernel32_dll_OpenMutexW(CPU *c) {
+    set_last_error(A2 ? 2 : 87);
+    RET(0);
+}
+void I_kernel32_dll_OpenSemaphoreA(CPU *c) {
+    set_last_error(A2 ? 2 : 87);
+    RET(0);
+}
+void I_kernel32_dll_OpenSemaphoreW(CPU *c) {
+    set_last_error(A2 ? 2 : 87);
+    RET(0);
+}
+
+// ---------------- IsBad*Ptr: real probing of the host address space (guest pointers are host pointers) ----------------
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <sys/sysctl.h>
+// Returns 1 when [p, p+n) is not entirely mapped with the requested protection.
+static int range_bad(uint64_t p, uint64_t n, vm_prot_t need) {
+    if (!n)
+        return 0;
+    if (p + n < p)
+        return 1;
+    uint64_t at = p, end = p + n;
+    while (at < end) {
+        mach_vm_address_t a = at;
+        mach_vm_size_t sz = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj;
+        if (mach_vm_region(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj) !=
+            KERN_SUCCESS)
+            return 1;
+        if (a > at || (info.protection & need) != need)
+            return 1;
+        at = a + sz;
+    }
+    return 0;
+}
+void I_kernel32_dll_IsBadReadPtr(CPU *c) {
+    RET(range_bad(A0, A1, VM_PROT_READ));
+}
+void I_kernel32_dll_IsBadHugeReadPtr(CPU *c) {
+    RET(range_bad(A0, A1, VM_PROT_READ));
+}
+void I_kernel32_dll_IsBadWritePtr(CPU *c) {
+    RET(range_bad(A0, A1, VM_PROT_READ | VM_PROT_WRITE));
+}
+void I_kernel32_dll_IsBadHugeWritePtr(CPU *c) {
+    RET(range_bad(A0, A1, VM_PROT_READ | VM_PROT_WRITE));
+}
+void I_kernel32_dll_IsBadCodePtr(CPU *c) {
+    RET(!A0 || range_bad(A0, 1, VM_PROT_READ));
+}
+static void bad_string(CPU *c, int wide) {
+    uint64_t p = A0, max = A1, i = 0, w = wide ? 2 : 1;
+    for (; i < max; i++) {
+        if (range_bad(p + i * w, w, VM_PROT_READ)) {
+            RET(1);
+            return;
+        }
+        int z = wide ? !*(uint16_t *)PTR(p + i * w) : !*(uint8_t *)PTR(p + i);
+        if (z)
+            break;
+    }
+    RET(0);
+}
+void I_kernel32_dll_IsBadStringPtrA(CPU *c) {
+    bad_string(c, 0);
+}
+void I_kernel32_dll_IsBadStringPtrW(CPU *c) {
+    bad_string(c, 1);
+}
+// CheckRemoteDebuggerPresent(process, *present): real P_TRACED state of this process (self only)
+void I_kernel32_dll_CheckRemoteDebuggerPresent(CPU *c) {
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid() };
+    struct kinfo_proc info;
+    size_t size = sizeof info;
+    int traced = (sysctl(mib, 4, &info, &size, NULL, 0) == 0) && (info.kp_proc.p_flag & P_TRACED);
+    if (!A1) {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        RET(0);
+        return;
+    }
+    wr32(A1, traced ? 1 : 0);
+    RET(1);
+}
+// FlushInstructionCache(process, base, size): guest code is lifted native code, there is no guest icache to flush.
+void I_kernel32_dll_FlushInstructionCache(CPU *c) {
+    RET(1);
+}
 
 // ---------------- messages and processes ----------------
 // FormatMessageA(flags, source, id, lang, buffer, size, args): system messages as "Error <n>." (no message
@@ -2172,10 +2443,18 @@ void I_kernel32_dll_FormatMessageA(CPU *c) {
     RET(length);
 }
 #define SELF_PID 0x1000   // what GetCurrentProcessId reports (teb.c)
-// OpenProcess(access, inherit, pid): this process only (its pseudo handle); GetProcessId(handle)
+// OpenProcess(access, inherit, pid): this process, or a live host process (the Steam client: the DRM payload opens
+// the pid published in ActiveProcess\\pid to check that the client is running). A dead pid is ERROR_INVALID_PARAMETER.
 void I_kernel32_dll_OpenProcess(CPU *c) {
     if ((uint32_t)A2 == SELF_PID) {
         RET(CURRENT_PROCESS_HANDLE);
+        return;
+    }
+    pid_t host_pid = (pid_t)(uint32_t)A2;
+    if (host_pid > 1 && kill(host_pid, 0) == 0) {
+        HObj *object = h_alloc(HT_OTHER);
+        object->data = (void *)(uintptr_t)host_pid;
+        RET(h_new(object));
         return;
     }
     set_last_error(ERROR_INVALID_PARAMETER);

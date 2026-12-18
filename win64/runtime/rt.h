@@ -41,6 +41,7 @@ gfn rt_find_func(uint64_t address);
 // native library's): asked when the game calls an address that is no guest or host function. It makes the call,
 // pops the return address the game pushed and returns 1, or returns 0 for an address that isn't its own.
 extern int (*rt_unknown_call)(CPU *c, uint64_t target);
+extern int (*rt_unknown_target_hook)(CPU *c, uint64_t target);
 void rt_backtrace(CPU *c);
 CPU *cpu_new(uint64_t stack_size);
 uint64_t guest_call(CPU *c, uint64_t addr, int nargs, const uint64_t *args);
@@ -65,6 +66,8 @@ uint32_t get_last_error(void);
 
 // translated DLLs (rt.c)
 const GModule *rt_find_module(const char *base_name);
+const GModule *rt_module_by_name(const char *name);
+int rt_module_adopt(const GModule *module);
 int rt_module_loaded(const GModule *m);
 const GModule *rt_module_at(uint64_t address);
 int rt_load_module(const GModule *m, const char *host_path);

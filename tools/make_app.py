@@ -156,7 +156,7 @@ with tempfile.TemporaryDirectory() as tmp:
         subprocess.run([sys.executable, os.path.join(here, "app_icon.py"), game_exe, png], check=True)
     iconset = os.path.join(tmp, app_name + ".iconset")
     os.makedirs(iconset)
-    for size in (16, 32, 64, 128, 256, 512):
+    for size in (16, 32, 128, 256, 512):
         for scale in (1, 2):
             pixels = size * scale
             if scale == 2:
@@ -165,7 +165,11 @@ with tempfile.TemporaryDirectory() as tmp:
                 name = "icon_%dx%d.png" % (size, size)
             subprocess.run(["sips", "-z", str(pixels), str(pixels), png, "--out", os.path.join(iconset, name)],
                            check=True, capture_output=True)
-    subprocess.run(["iconutil", "-c", "icns", iconset, "-o", os.path.join(res, app_name + ".icns")], check=True)
+    icns_out = os.path.join(res, app_name + ".icns")
+    made = subprocess.run(["iconutil", "-c", "icns", iconset, "-o", icns_out],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if made.returncode != 0:
+        subprocess.run([sys.executable, os.path.join(here, "png_to_icns.py"), icns_out, iconset], check=True)
     shutil.copy2(png, os.path.join(res, app_name + ".png"))   # e.g. for a Steam library shortcut
 
 # ad-hoc signatures: the bundled dylibs first, then the whole bundle (arm64 code must be signed to run)

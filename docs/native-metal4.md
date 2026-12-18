@@ -27,26 +27,47 @@ Framework hooks:
   `mt8_native_guest_mode()` and forwards to `mt8_native_guest_invoke`; screenshot, snapshot
   and skip hooks route to the native presentation path when native mode is active.
 - `win64/tools/gen_vk.py` and regenerated `win64/runtime/vk_thunks.h`: all 728 generated
-  thunks carry the same opt-in native dispatch.
+  thunks carry the same native dispatch (Metal 4 by default; explicit Vulkan fallback).
 - `win64/win64.mk`: compiles the native modules on macOS, adds the native headers to
   `FW_HDR`, links `-framework MetalFX`, and suppresses the macOS 27 availability warning for
   the preserved platform module. iOS builds are unchanged.
 - `win64/tests/native/`: the preserved GPU selftests adapted to the framework paths, plus
   `run_native_selftests.sh`.
 
+## Memory stabilization fixes (preserved checkpoint)
+
+The checkpoint's memory fixes are part of the framework's native Metal 4 renderer (copied from the preserved
+snapshot; `MT8NativeRT.m`/`MT8NativeRT.h` byte-identical, `MT8NativeGuest.m` identical except for the added
+missing-SSBO-map hard failure):
+
+- Placement-heap image aliasing (`MTLHeapTypePlacement`) instead of one MTLTexture per aliased VkImage, with lazy
+  image/heap backing and retirement.
+- Lazy buffer, command and descriptor allocation with bounded pools.
+- Bounded TLAS auxiliary buffers with completion-driven retirement.
+- Completion-safe acceleration-structure retirement through a shared event, bounded acceleration-structure recycle
+  pool, real GPU compacted-size query buffers and `copyAndCompactAccelerationStructure`.
+- Retire/recycle bookkeeping in `MT8NativeRTEngine.m` and native FidelityFX/MetalFX host bridge memory handling.
+
+The 277 GPU selftests exercise these paths (heap buffer lifecycle, compute/texture bindings, acceleration-structure
+build/refit/copy/compact, retirement/recycle/residency teardown).
+
 ## Runtime selection and rollback
 
-Native mode is opt-in:
+Native Metal 4 is the default in this Mac Tech 8 version, not an optional mode:
 
-- `MT8_NATIVE_GUEST=1` or `MT8_RENDERER_MODE=native` selects the native guest driver.
-- Default behavior (no variable set, or `MT8_RENDERER_MODE=historical` /
-  `MT8_NATIVE_GUEST=0`) remains the framework's original Vulkan/KosmicKrisp path.
-- Rollback is therefore just unsetting the native variables (or checking out `main`).
+- With no renderer variables set, `mt8_native_guest_mode()` returns true and the native Metal 4 guest driver
+  serves the engine Vulkan ABI. The DOOM: The Dark Ages profile (`profiles/doom-the-dark-ages/src/game.c`) also
+  records this default before Vulkan initialization.
+- The original Vulkan/KosmicKrisp backend is an explicit fallback selected with `MT8_RENDERER_MODE=historical`,
+  `MT8_NATIVE_GUEST=0`, or `RT_GRAPHICS=kosmickrisp` (the converter's Launch Game option sets these).
+- Unsetting variables therefore keeps native Metal 4 active; rollback to historical behavior requires explicitly
+  selecting the fallback variables (or checking out `main`).
 
 In native mode the guest driver expects a generated `guest-aot` directory containing
 `manifest.txt`, `guest_graphics.metallib`, `guest_rt_manifest.txt`, `guest_rt.metallib`
-and, preferably, `ssbo_writes.txt` (format per line: `<shader hash hex16> <set> <binding>`;
-fallback filename `ssbo.txt` is also read). It searches `MT8_GUEST_AOT_DIR`, then
+and `ssbo_writes.txt` or its conservative fallback `ssbo.txt` (format per line: `<shader hash hex16> <set> <binding>`).
+If neither SSBO write map exists or is non-empty, the driver refuses to start (fatal abort) rather than running
+with unsafe static BLAS caching. It searches `MT8_GUEST_AOT_DIR`, then
 `../Resources/guest-aot` and `Resources/guest-aot` relative to the executable, then
 `optimized-renderer/guest-aot`. A game project packages its own generated directory with
 `make_app.py --resource <dir>=guest-aot` (or sets `MT8_GUEST_AOT_DIR` when testing).
@@ -54,19 +75,20 @@ fallback filename `ssbo.txt` is also read). It searches `MT8_GUEST_AOT_DIR`, the
 `tools/mt8_guest_shaders.py` and `tools/mt8_guest_rt_shaders.py` convert captured SPIR-V
 modules (`<hash16>.spv` in `MT8_SHADER_CAPTURE_DIR`, default `guest-shaders/`) into that
 directory (`MT8_GUEST_AOT_DIR`, default `build/guest-aot/`). They require an external
-SPIRV-Cross-Metal4RT build pointed to by `MT8_SPIRV_CROSS` / `MT8_SPIRV_CROSS_RT` (supporting
-`--msl-enable-ray-tracing-pipeline-emulation` and `--msl-enable-int64-atomic-lock-table`);
-the patched SPIRV-Cross build and the captured modules themselves are not committed here.
-`ssbo_writes.txt` lists the storage-buffer bindings that shaders write; it can be produced by
-an offline SPIR-V analysis pass. If it is absent the driver falls back to `ssbo.txt` (the
-conservative list of all storage-buffer bindings). If neither file is supplied, no SSBO
-binding is marked GPU-written and the static-BLAS cache can observe stale host-visible
-geometry data, so a game project using the native renderer must provide one of them.
+SPIRV-Cross-Metal4RT CLI pointed to by `MT8_SPIRV_CROSS` / `MT8_SPIRV_CROSS_RT` (supporting
+`--msl-enable-ray-tracing-pipeline-emulation` and `--msl-enable-int64-atomic-lock-table`); the independently built
+tool is bundled at `tools/spirv_cross_metal4rt` (see `converter/THIRD_PARTY_NOTICES.txt`), while the captured
+modules and generated AOT outputs themselves are not committed here.
+`ssbo_writes.txt` lists the storage-buffer bindings that shaders write; the converter generates a conservative
+`ssbo.txt` from the shader manifests (all buffer bindings) automatically. A refined map can be supplied as an
+optimization. The preserved checkpoint's refined map had 585 written bindings across 193 of 939 graphics shaders.
 
 ## Build requirements
 
-- Apple Silicon Mac, Xcode Command Line Tools with the macOS 26 SDK (Metal 4 / MetalFX
-  APIs), Python 3.
+- Apple Silicon Mac, Xcode with the macOS 26+ SDK (Metal 4 / MetalFX APIs) and the Metal compiler
+  (`xcrun --sdk macosx metal`). Xcode 26+ ships the Metal compiler as a separate Metal Toolchain component; install
+  it from Xcode > Settings > Components or with `xcodebuild -downloadComponent MetalToolchain`.
+- Python 3 with `capstone` and `lief` for translation and AOT tooling (the converter can create a local `.venv`).
 - No new Homebrew dependencies. `make runtime` / `make app` compile the new modules
   automatically on macOS.
 
@@ -78,11 +100,30 @@ Proprietary game material and credentials are not in this branch:
   generated C), game assets, saves, screenshots, logs, Steam IDs/tickets or credentials.
 - No captured SPIR-V shaders, no compiled `guest-aot` metallibs/manifests or
   `ssbo_writes.txt` (all are generated from the user's own game copy).
-- No game-specific engine-function replacements or hub wrappers (`MT8NativeFast.c`,
-  `MT8NativeEngine.c`, `MT8EngineOverrides.c`, `src/game.c`, old custom runtime files).
-  Those belong to the game project, not the framework. The generic renderer bridge
-  (`MT8NativeEngineBridge`, `MT8NativeRTEngine`) is included so a game project can supply
-  the capture layer itself.
+- No game-specific engine-function replacements or hub wrappers are in the framework itself. The DOOM: The Dark
+  Ages conversion profile (`profiles/doom-the-dark-ages/`) supplies `MT8NativeFast.c`, `MT8NativeEngine.c`,
+  `MT8EngineOverrides.c`, `MT8NativeEngineCompat.c`, `game.c` settings, the Bink translation rules and the converter
+  scripts. Its local conversion workflow extracts and translates the Steam DRM payload from the user's own game
+  executable, captures SPIR-V and compiles the guest AOT library locally; none of that output is committed or
+  bundled.
+- Recovered framework-side compatibility needed by the MT8 generated code and the game's Steam DRM wrapper:
+  - `win64/tools/mt8/recomp64.py`: preserved AVX/EVEX static translator with fresh `GModule` SHA-256 fields and
+    correct handling of the packer thunk (`call next-instruction` fallthrough suppression and dynamic return
+    dispatch when a function overwrites its own return-address slot); SIMDe headers in `win64/tools/mt8/simde/`
+    and MT8 compatibility headers in `win64/runtime/mt8/`.
+  - `win64/runtime/cpu.h`: MT8 EVEX/YMM compatibility fields.
+  - `kernel32.c` / `handles.c` / `ucrt.c` / `ntdll.c` / `registry.c` / `steamclient.c` / `files.c`: legacy
+    `msvcrt.dll` aliases, pseudo modules with minimal PE headers, the fuller known-DLL list, named events, legacy
+    ntdll queries, registry emulation seeded from the host Steam client's `registry.vdf` (including
+    `HKCU\Software\Valve\Steam\ActiveProcess` for the DRM payload), the native `steamclient.dylib` bridge with the
+    genuine `legacycompat/steamclient64.dll` identity, and `steamclient64.dll` path mapping to Steam's shipped
+    identity file.
+  - `rt.c` / `kernel32.c`: adopted guest-mapped translated images (`rt_unknown_target_hook`, `rt_module_adopt`,
+    `rt_anon_image_base`) and `MT8_DUMP_PROTECT_REGION` for the local bootstrap payload dump.
+  - `vulkan.c`: `MT8_VULKAN_DIRECT_LIBRARY` for the direct MoltenVK capture pass and `MT8_SHADER_DUMP_DIR` to save
+    distinct guest SPIR-V modules under their FNV-1a hash.
+  - `tools/make_app.py` icon generation fallback (`tools/png_to_icns.py`) for hosts where `iconutil` rejects a
+    valid iconset.
 - No old custom Vulkan ABI runtime (`Adapter.c`, `Memory.m`, `HistoricalMetal4*`,
   `Display23.c`, etc.); the framework's existing runtime and KosmicKrisp path are preserved.
 
@@ -127,27 +168,87 @@ The preserved snapshot is the Phase 0 memory-stabilization checkpoint (`8f2e1ece
     or the written-SSBO/written-binding map. The preserved build relied on a refined
     `ssbo_writes.txt` (585 written bindings across 193 of 939 shaders) to distinguish
     GPU-written geometry buffers from static ones while keeping static BLAS caching safe; a
-    conservative `ssbo.txt` that marks every SSBO binding also works. The offline converter
-    needs an external SPIRV-Cross-Metal4RT build (`MT8_SPIRV_CROSS` / `MT8_SPIRV_CROSS_RT`).
+    conservative `ssbo.txt` that marks every SSBO binding also works. The converter uses the bundled
+    SPIRV-Cross-Metal4RT CLI (`tools/spirv_cross_metal4rt`).
 - Earlier matched tests used MetalFX Balanced 1104×690 → 1920×1200 and kept rendered FPS
   separate from display refresh rate.
 
-## Verification performed for this branch
+## Verification performed for this release candidate
 
-- Clean `make runtime` build using `win64/win64.mk` on macOS 26 / arm64 succeeded with no
-  warnings or errors, including all new native modules and `-framework MetalFX`.
-- A link smoke test combining the compiled runtime objects with stub game-table globals
-  linked successfully and recorded the MetalFX framework dependency.
-- Native GPU selftests (`win64/tests/native/run_native_selftests.sh`) passed on this
-  Apple M4 Pro:
+- **GPU selftests:** `win64/tests/native/run_native_selftests.sh` passed (277 checks total):
   - native Metal 4 foundation: 8 checks
   - native renderer / engine bridge / AOT-negative path / MetalFX spatial: 30 checks
-  - native RT core (BLAS/TLAS build, linked pipelines, traces, refit, copy/compact,
-    GPU-driven TLAS, retirement): 86 checks
+  - native RT core (BLAS/TLAS build, linked pipelines, traces, refit, copy/compact, GPU-driven TLAS, retirement): 86 checks
   - native platform layer (WSI, swapchain, temporal MetalFX): 62 checks
   - native RT engine bridge: 91 checks
-- `tests/recomps/check.py` could not run in this checkout because the framework's
-  `third_party/` git submodules (dxvk, ffmpeg, spirv-cross, etc.) are not initialized; no
-  existing game recomp was rebuilt or launched.
-- No full game app was rebuilt or launched for this integration; the preserved 50 FPS
-  binary and source snapshot remain unchanged under the game report's `preserved/` folder.
+  - embedded checks: compute-buffer-binding 64, texture-argument-binding 256, heap-buffer-lifecycle 64 (MTLHeap, deferred retire, live heaps restored)
+- **Framework regression tests:** `make -C tests/host macos` passed (`all passed`). `tests/recomps/check.py` could
+  not run in this checkout because the framework's other `third_party/` git submodules (dxvk, ffmpeg, spirv-cross,
+  etc.) are not initialized.
+- **Clean ARM64 conversion:** the release `Mac Tech 8 Converter.app` was run headless from a clean work directory
+  against the installed supported game copy. It exited 0: translated 218,597 game functions + 670 Bink functions,
+  prepared 9 override targets, built the bootstrap and final ARM64 executables, dumped/translated the 233,472-byte
+  Steam DRM payload as module `steamdrmp`, captured the full 1,011-module SPIR-V set (939 graphics + 72 RT), built
+  `guest_graphics.metallib` (21.7 MB) and `guest_rt.metallib` (3.24 MB), generated refined `ssbo_writes.txt`
+  (895 bindings across the 965 shader modules with buffer bindings) plus conservative `ssbo.txt` (11,964 bindings), staged only runtime AOT
+  artifacts into the app bundle (295 MB), set `LSSupportsGameMode=false`, and passed `codesign --verify --deep --strict`.
+- **SSBO safety gate:** launching the converted app against an AOT directory with the SSBO maps removed aborted
+  with exit 134 and `FATAL ssbo_writes.txt / ssbo.txt is missing or empty ... refusing unsafe static BLAS caching`.
+- **Native Metal 4 default:** launching the converted app with `MT8_RENDERER_MODE`, `MT8_NATIVE_GUEST` and
+  `RT_GRAPHICS` all unset initialized `[MT8-NATIVE-GUEST] device created Metal4 device='Apple M4 Pro'` and
+  `manifest loaded ... shaders=1011`.
+- **Steam/auth:** `[steam] using .../libsteam_api.dylib`, `[steam] ownership: app 3017860 owned by Steam ID ...`,
+  `[steam] SteamAPI_Init: online as ...` and `Steam initialized` all succeeded; no auth failure was logged.
+- **Gameplay/RT:** reached `GAME_STATE_INGAME` via the scripted title/menu/campaign-save flow (save
+  `GAME-AUTOSAVE1` loaded `game/sp/m1_intro/m1_intro`), moved the player with input events, captured gameplay
+  screenshots, and logged active hardware RT: `RT pipeline create stages=74 groups=63 raygens=13 maxRec=1`,
+  BLAS/TLAS builds, `rtprims`/`rtinst` telemetry. Autosave wrote `GAME-AUTOSAVE1/game.duration.dat` (187,393 bytes)
+  through Steam Remote Storage. No `FATAL`, `GPUFAULT`, `QUEUEERR` or crash signal occurred.
+- **MetalFX:** temporal MetalFX is covered by the 62-check platform selftest (and preserved checkpoint in-game
+  capture); the fresh profile run used the engine's default upscaler setting (`renderUpscaler=1`), and the scripted
+  launch did not switch the menu setting to FSR/MetalFX, so in-game MetalFX temporal upscaling was not separately
+  revalidated through the settings UI in this pass. No frame generation is implemented or claimed; rendered FPS is
+  distinct from display refresh rate.
+- **Memory/stability:** a 236 s run (158 s post-INGAME) with the conservative map stayed at ~9.85 GB tracked Metal
+  (`max 9.91 GB`), 3,327 live acceleration structures (~630 MB), and no fatal errors; the refined-map run (72 s
+  post-INGAME) tracked up to ~10.57 GB (`4,132` live AS / 1.24 GB) as level streaming continued, with RSS ~3.9 GB
+  peak (host process). This is higher than the preserved checkpoint's early 9.65 GB / 2,790 AS sample, which was
+  taken only ~2 s after `GAME_STATE_INGAME`; full-level long-soak and Combat/transition stress remain bounded
+  samples rather than exhaustive validation.
+- **Performance:** the refined map restored normal throughput: median after-INGAME DIAG (2-frame window) was
+  `42.8 ms` CPU wall (`~21.4 ms/frame`, ~47 FPS) and `46.7 ms` GPU busy (`~23.4 ms/frame`) at native 1920x1200
+  without FSR/MetalFX; an in-game screenshot overlay showed ~41 FPS / 21.0 ms in a heavier view. Preserved checkpoint
+  early-gameplay sample with FSR Balanced via MetalFX (1104x690 -> 1920x1200) was ~12.35 ms/frame CPU wall
+  (~81 FPS) and ~11.3 ms GPU busy. A conservative SSBO map that marks all 11,964 buffer bindings as GPU-written
+  remains functionally correct but adds large per-frame CPU overhead (measured ~470 ms per 2-frame DIAG); the
+  converter therefore generates the refined `ssbo_writes.txt` by SPIR-V analysis and ships the conservative
+  `ssbo.txt` only as a fallback.
+- **Preserved checkpoint:** the preserved 50 FPS snapshot was not modified; its binary SHA-256 remains
+  `8f2e1ece265ad949e1612757f5bbc9284bd12159fcf18e3e962ad86ff0654347`. `main` remains
+  `71aa9fae79a0b9bcdca6d847e604cc7819c933ec`.
+
+## Converter workflow (`profiles/doom-the-dark-ages`, `converter/`)
+
+The Mac Tech 8 Converter app (SwiftUI, `converter/MacTech8Converter.swift`) embeds this framework, the game profile
+and the conversion scripts. It detects the Steam installation from `libraryfolders.vdf` (with manual folder
+selection), validates Apple Silicon/Xcode/Metal/Python/game hashes/Steam, translates, builds and packages the app
+from the user's own game copy:
+
+1. Verify Xcode, macOS SDK, Metal compiler, Python `capstone`/`lief` and the two supported game files by SHA-256.
+2. Translate `DOOMTheDarkAges.exe` (218,597 functions) and `bink2w64.dll` (670 functions, rebased to 0x162000000)
+   with the preserved MT8 translator; prepare the nine engine override targets.
+3. Build a bootstrap ARM64 executable, run it once locally to dump the Steam DRM payload image through
+   `MT8_DUMP_PROTECT_REGION`, unrelocate it into `build/payload_pe.dll`, translate it as module `steamdrmp` at
+   0x170000000, generate `PayloadAdopt.c`/`payload.mk`, and relink the final executable.
+4. Run the local Vulkan capture pass with the bundled `vendor/libMoltenVK.1.4.3.dylib` (strict Metal 4 capture
+   library) and `MT8_SHADER_DUMP_DIR`. The scripted input advances the intro, warning, title and menu screens; a
+   transient capture crash is retried once; capture ends after gameplay or when the shader set stabilizes.
+5. Convert captured SPIR-V with `tools/mt8_guest_shaders.py` + `tools/mt8_guest_rt_shaders.py`
+   (`tools/spirv_cross_metal4rt`, Apple `metal`/`metallib`), run offline SPIR-V write analysis for
+   `ssbo_writes.txt`, write conservative `ssbo.txt`, and validate all required AOT outputs.
+6. Stage only runtime AOT artifacts (`manifest.txt`, metallibs, manifests, SSBO maps, `aot_meta.json`), package
+   `DOOM The Dark Ages.app` with `tools/make_app.py`, set `LSSupportsGameMode=false`, ad-hoc sign and verify.
+
+The converter GUI provides Steam auto-detection, folder picker, validation status, a single Convert button, Clean
+Rebuild, progress/log panel, Launch Game and Reveal App. The converted app defaults to Native Metal 4; the
+converter's Launch Game renderer choice can test the explicit Vulkan/KosmicKrisp fallback.

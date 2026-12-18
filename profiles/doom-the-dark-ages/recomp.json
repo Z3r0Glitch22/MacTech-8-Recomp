@@ -1,0 +1,32 @@
+{
+  "name": "DOOM: The Dark Ages",
+  "target": "win64",
+  "app_name": "DoomTheDarkAges",
+  "app_display": "DOOM: The Dark Ages",
+  "app_file": "DOOM The Dark Ages",
+  "bundle_id": "org.mactech8.doomthedarkages",
+  "game_folder": "DOOMTheDarkAges",
+  "game_file": "DOOMTheDarkAges.exe",
+  "game_sha256": "80ae52b96b0060122a8b4ea402490b838e5b791c5d5d2f161d970556e3d86d6f",
+  "bink_file": "bink2w64.dll",
+  "bink_sha256": "87ded62da5cedb9083016833dc7149af1f4c14aeebc25d91f3ea60ce7130e338",
+  "env_prefix": "MT8",
+  "steam_app_id": 3017860,
+  "modules": [
+    { "name": "bink2w64", "file": "bink2w64.dll" }
+  ],
+  "graphics": {
+    "choices": {
+      "native": {
+        "label": "Native Metal 4 (recommended)",
+        "about": "The native ARM64 Metal 4 guest renderer with hardware ray tracing and MetalFX.",
+        "env": { "MT8_RENDERER_MODE": "native", "MT8_NATIVE_GUEST": "1" }
+      },
+      "kosmickrisp": {
+        "label": "KosmicKrisp (Vulkan fallback)",
+        "about": "The original Vulkan/KosmicKrisp runtime path. Requires a bundled or installed KosmicKrisp driver.",
+        "env": { "MT8_RENDERER_MODE": "historical", "MT8_NATIVE_GUEST": "0" }
+      }
+    }
+  }
+}

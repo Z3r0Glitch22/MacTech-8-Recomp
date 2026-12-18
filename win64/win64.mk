@@ -47,11 +47,13 @@ include $(FW)/host/platform.mk
 FW_INC     = -I$(W64)/runtime -I$(FW) -I$(FW)/third_party/vulkan/include
 WARN       = -Wno-unused-variable -Wno-unused-but-set-variable -Wno-unused-label
 CFLAGS    ?= -O1 -g $(TARGET_FLAGS) $(WARN) $(FW_INC)
+CFLAGS    += $(EXTRA_CFLAGS)
 # translated code: -O2 so clang's loop vectorizer turns per-lane XMM loops back into NEON.
 # Conditional jumps come out as `if ((sf==of))` (the condition table keeps each condition parenthesized for use
 # inside other expressions); clang flags every one with -Wparentheses-equality, about 20,000 lines per build.
 GEN_WARN   = $(WARN) -Wno-parentheses-equality
 GEN_CFLAGS ?= -O2 -g $(TARGET_FLAGS) $(GEN_WARN) -I$(W64)/runtime
+GEN_CFLAGS += $(EXTRA_GEN_CFLAGS)
 
 # ---- profile-guided optimization ----
 #   make app PGO=gen BUILD=build-pgo   instrumented build; play it (each run writes $(PGO_DIR)/*.profraw on exit)
@@ -73,7 +75,7 @@ endif
 pgo-merge:
 	xcrun llvm-profdata merge -o "$(PGO_DATA)" "$(PGO_DIR)"/*.profraw
 
-TRANSLATE = $(PYTHON) $(W64)/tools/recomp64.py
+TRANSLATE ?= $(PYTHON) $(W64)/tools/recomp64.py
 # RECOMP_IR=1: translate through the shared IR (tools/ir) the instructions it covers, in the game and its DLLs; off
 # by default while it grows
 RECOMP_IR ?= 0
@@ -112,7 +114,7 @@ $(BUILD)/libgame.a: $(GEN_OBJ)
 FW_RT_C = rt.c teb.c kernel32.c handles.c files.c vulkan.c display.c window.c bcrypt.c input.c xaudio2.c pdh.c \
           system.c dinput.c sockets.c wasapi.c fiber.c user32.c steam.c autocloud.c native.c spvfix.c setjmp.c \
           xreverb.c ucrt.c ucrt_stdio.c vcruntime.c msvcp.c cxxeh.c schannel.c cocoa.c iocp.c rawinput.c apiset.c \
-          crypt32.c win32_more.c
+          crypt32.c win32_more.c ntdll.c registry.c steamclient.c
 # OpenSSL (static, Homebrew's openssl@3) for crypt32.c's certificates and Schannel's DTLS; without it they report
 # "not supported"
 OPENSSL ?= $(firstword $(wildcard /opt/homebrew/opt/openssl@3 /usr/local/opt/openssl@3))

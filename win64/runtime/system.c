@@ -132,44 +132,6 @@ void I_kernel32_dll_GetComputerNameExA(CPU *c) {
                  0));
 }
 
-// ---------------- advapi32: an empty registry ----------------
-void I_advapi32_dll_RegOpenKeyExA(CPU *c) {
-    if (AN(4))
-        wr64(AN(4), 0);
-    RET(ERROR_FILE_NOT_FOUND);
-}
-void I_advapi32_dll_RegOpenKeyExW(CPU *c) {
-    I_advapi32_dll_RegOpenKeyExA(c);
-}
-void I_advapi32_dll_RegOpenKeyA(CPU *c) {
-    if (A2)
-        wr64(A2, 0);
-    RET(ERROR_FILE_NOT_FOUND);
-}
-void I_advapi32_dll_RegCreateKeyExA(CPU *c) {
-    if (AN(7))
-        wr64(AN(7), 0);
-    RET(ERROR_FILE_NOT_FOUND);
-}
-void I_advapi32_dll_RegQueryValueExA(CPU *c) {
-    RET(ERROR_FILE_NOT_FOUND);
-}
-// RegQueryInfoKeyA(key, class, *classlen, reserved, *subkeys, *maxsubkeylen, *maxclasslen, *values, *maxvaluenamelen,
-//                  *maxvaluelen, *secdesclen, *lastwrite): an empty key
-void I_advapi32_dll_RegQueryInfoKeyA(CPU *c) {
-    if (A2)
-        wr32(A2, 0);
-    for (int i = 4; i <= 10; i++)
-        if (AN(i))
-            wr32(AN(i), 0);
-    if (AN(11))
-        wr64(AN(11), 0);
-    RET(0);
-}
-void I_advapi32_dll_RegEnumValueA(CPU *c) {
-    RET(ERROR_NO_MORE_ITEMS);
-}
-
 // ---------------- dbghelp.dll: no symbols ----------------
 // The game's crash handler and stack tracer see it unavailable.
 void I_dbghelp_dll_SymGetOptions(CPU *c) {
@@ -209,23 +171,6 @@ void I_dbghelp_dll_UnDecorateSymbolName(CPU *c) {
 }
 void I_dbghelp_dll_MiniDumpWriteDump(CPU *c) {
     RET(0);
-}
-void I_advapi32_dll_RegQueryValueExW(CPU *c) {
-    RET(ERROR_FILE_NOT_FOUND);
-}
-void I_advapi32_dll_RegSetValueExA(CPU *c) {
-    RET(ERROR_INVALID_HANDLE);
-}
-void I_advapi32_dll_RegCloseKey(CPU *c) {
-    RET(0);
-}
-void I_advapi32_dll_RegCreateKeyA(CPU *c) {   // no registry (as RegCreateKeyExA)
-    if (A2)
-        wr64(A2, 0);
-    RET(ERROR_FILE_NOT_FOUND);
-}
-void I_advapi32_dll_RegDeleteValueA(CPU *c) {
-    RET(ERROR_FILE_NOT_FOUND);
 }
 
 // ---------------- shell32: known folders under C:\users\Player ----------------

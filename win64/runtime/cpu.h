@@ -111,6 +111,14 @@ typedef struct CPU {
     // the upper 128 bits of the ymm registers (the low 128 are xmm[n]): AVX code only (recomp64.py --avx). Kept last,
     // so the fields before it are where they always were.
     XMM ymmh[16];
+    // The MT8 AVX/EVEX translator (win64/tools/mt8/) uses these compatibility fields; the standard translator
+    // only uses ymmh above.
+    XMM ymm_hi[16];
+    struct {
+        XMM upper[16][2];
+        XMM extended[16][4];
+        uint64_t k[8];
+    } mt8_evex;
 } CPU;
 // F16C (vcvtph2ps, vcvtps2ph): IEEE half precision, rounded to nearest even
 static inline float rt_half_to_float(uint16_t bits) {

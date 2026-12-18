@@ -75,10 +75,18 @@ static bool ng_env_on(const char *name, bool defval) {
 bool mt8_native_guest_mode(void) {
     static int mode = -1;
     if (mode < 0) {
+        // Mac Tech 8 defaults to the native Metal 4 guest driver, not the historical Vulkan path. The original
+        // Vulkan/KosmicKrisp backend is an explicit fallback: MT8_RENDERER_MODE=historical (or RT_GRAPHICS=
+        // kosmickrisp/vulkan) or MT8_NATIVE_GUEST=0.
         const char *m = getenv("MT8_RENDERER_MODE");
-        if (m && !strcmp(m, "historical")) mode = 0;
-        else if (m && !strcmp(m, "native")) mode = 1;
-        else mode = ng_env_on("MT8_NATIVE_GUEST", 0) ? 1 : 0;
+        const char *g = getenv("RT_GRAPHICS");
+        if ((m && !strcmp(m, "historical")) || (g && (!strcmp(g, "kosmickrisp") || !strcmp(g, "vulkan") ||
+                                                      !strcmp(g, "historical"))))
+            mode = 0;
+        else if (m && !strcmp(m, "native"))
+            mode = 1;
+        else
+            mode = ng_env_on("MT8_NATIVE_GUEST", 1) ? 1 : 0;
     }
     return mode != 0;
 }
@@ -530,14 +538,19 @@ static void ng_load_manifest(void) {
     { NSString *sp = [found stringByAppendingPathComponent:@"ssbo_writes.txt"];
       if (![[NSFileManager defaultManager] fileExistsAtPath:sp]) sp = [found stringByAppendingPathComponent:@"ssbo.txt"];
       NSString *st = [[NSFileManager defaultManager] fileExistsAtPath:sp] ? [NSString stringWithContentsOfFile:sp encoding:NSUTF8StringEncoding error:nil] : nil;
+      NSUInteger write_entries = 0;
       if (st) {
           for (NSString *line in [st componentsSeparatedByString:@"\n"]) {
               unsigned long long sh = 0; unsigned set = 0, bind = 0;
               if (sscanf(line.UTF8String, "%llx %u %u", &sh, &set, &bind) == 3 && set < NG_SETS) {
                   NGShaderInfo *si = g_shaders[@(sh)];
-                  if (si) { if (bind < 64) si->_ssboLo[set] |= (1ull << bind); else if (bind < 128) si->_ssboHi[set] |= (1ull << (bind - 64)); }
+                  if (si) { if (bind < 64) si->_ssboLo[set] |= (1ull << bind); else if (bind < 128) si->_ssboHi[set] |= (1ull << (bind - 64)); write_entries++; }
               }
           }
+      }
+      if (!st || write_entries == 0) {
+          NG_LOG("FATAL ssbo_writes.txt / ssbo.txt is missing or empty in %s; refusing unsafe static BLAS caching (generate a conservative map from the shader manifest)", g_aot_dir.UTF8String);
+          abort();
       }
     }
     NG_LOG("manifest loaded dir=%s shaders=%lu", g_aot_dir.UTF8String, (unsigned long)g_shaders.count);

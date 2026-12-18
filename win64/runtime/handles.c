@@ -6,6 +6,7 @@
 #include "rt.h"
 #include "handles.h"
 #include <stdlib.h>
+#include <string.h>
 #include <sys/sysctl.h>
 #include <pthread/qos.h>
 #include "game.h"
@@ -439,22 +440,99 @@ void I_kernel32_dll_WaitForMultipleObjectsEx(CPU *c) {
 }
 
 // ---------------- events / mutexes / semaphores ----------------
-static uint64_t make_event(int manual, int initial) {
-    HObj *object = h_alloc(HT_EVENT);
-    object->manual = manual;
-    object->state = initial;
-    return h_new(object);
+// Named events are process-local, keyed by their name: a second CreateEvent with the same name returns the existing
+// object (with the last-error ERROR_ALREADY_EXISTS), and OpenEvent finds it. Some games and their plugins use named
+// events to coordinate their own modules and helper threads.
+static uint64_t named_event(char *name, int create, int manual, int initial) {
+    if (name && !*name) {
+        free(name);
+        name = NULL;
+    }
+    if (!create && !name) {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    pthread_mutex_lock(&handles_mutex);
+    int slot = 0;
+    for (int i = 1; i < HANDLE_SLOTS; ++i) {
+        HObj *object = handle_table[i];
+        if (!object) {
+            if (!slot)
+                slot = i;
+            continue;
+        }
+        if (name && object->name && !strcmp(name, object->name)) {
+            if (object->type != HT_EVENT) {
+                pthread_mutex_unlock(&handles_mutex);
+                free(name);
+                set_last_error(ERROR_INVALID_HANDLE);
+                return 0;
+            }
+            ++object->refs;
+            pthread_mutex_unlock(&handles_mutex);
+            free(name);
+            if (create)
+                set_last_error(183);   // ERROR_ALREADY_EXISTS
+            return (uint64_t)i * 4;
+        }
+    }
+    if (!create || !slot) {
+        pthread_mutex_unlock(&handles_mutex);
+        free(name);
+        set_last_error(create ? 4 : 2);   // ERROR_TOO_MANY_OPEN_FILES / ERROR_FILE_NOT_FOUND
+        return 0;
+    }
+    HObj *object = calloc(1, sizeof *object);
+    if (!object) {
+        pthread_mutex_unlock(&handles_mutex);
+        free(name);
+        set_last_error(8);   // ERROR_NOT_ENOUGH_MEMORY
+        return 0;
+    }
+    object->type = HT_EVENT;
+    object->manual = !!manual;
+    object->state = !!initial;
+    object->name = name;
+    object->refs = 1;
+    object->handle = (uint64_t)slot * 4;
+    handle_table[slot] = object;
+    pthread_mutex_unlock(&handles_mutex);
+    set_last_error(0);
+    return (uint64_t)slot * 4;
+}
+static char *event_name(uint64_t pointer, int wide) {
+    if (!pointer)
+        return NULL;
+    return wide ? w16_to_utf8(PTR(pointer)) : strdup(PTR(pointer));
+}
+static uint64_t event_dispatch(uint64_t pointer, int wide, int create, int manual, int initial) {
+    char *name = event_name(pointer, wide);
+    if (pointer && !name) {
+        set_last_error(8);
+        return 0;
+    }
+    return named_event(name, create, manual, initial);
 }
 void I_kernel32_dll_CreateEventW(CPU *c) {
-    RET(make_event((int)A1, (int)A2));
+    RET(event_dispatch(A3, 1, 1, (int)A1, (int)A2));
 }
 void I_kernel32_dll_CreateEventA(CPU *c) {
-    RET(make_event((int)A1, (int)A2));
+    RET(event_dispatch(A3, 0, 1, (int)A1, (int)A2));
 }
 // CreateEventExW(sec, name, flags, access): CREATE_EVENT_MANUAL_RESET 1, CREATE_EVENT_INITIAL_SET 2
 void I_kernel32_dll_CreateEventExW(CPU *c) {
     uint32_t flags = (uint32_t)A2;
-    RET(make_event(flags & 1, (flags >> 1) & 1));
+    RET(event_dispatch(A1, 1, 1, flags & 1, (flags >> 1) & 1));
+}
+void I_kernel32_dll_CreateEventExA(CPU *c) {
+    uint32_t flags = (uint32_t)A2;
+    RET(event_dispatch(A1, 0, 1, flags & 1, (flags >> 1) & 1));
+}
+void I_kernel32_dll_OpenEventA(CPU *c) {
+    RET(event_dispatch(A2, 0, 0, 0, 0));
+}
+void I_kernel32_dll_OpenEventW(CPU *c) {
+    RET(event_dispatch(A2, 1, 0, 0, 0));
 }
 void I_kernel32_dll_SetEvent(CPU *c) {
     WakeList list = { .count = 0 };
@@ -761,6 +839,9 @@ void I_kernel32_dll_FlsFree(CPU *c) {
     I_kernel32_dll_TlsFree(c);
 }
 void I_kernel32_dll_FlsGetValue(CPU *c) {
+    I_kernel32_dll_TlsGetValue(c);
+}
+void I_kernel32_dll_FlsGetValue2(CPU *c) {
     I_kernel32_dll_TlsGetValue(c);
 }
 void I_kernel32_dll_FlsSetValue(CPU *c) {

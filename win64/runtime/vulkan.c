@@ -61,6 +61,22 @@ static const char *bundled_kosmickrisp(void) {
     return NULL;
 }
 static void vk_open(void) {
+    // MT8_VULKAN_DIRECT_LIBRARY: load a Vulkan implementation that exports vkGetInstanceProcAddr directly (for
+    // example the preserved MoltenVK build used for the automatic shader-capture pass), without a separate loader.
+    const char *direct_library = getenv("MT8_VULKAN_DIRECT_LIBRARY");
+    if (direct_library && *direct_library) {
+        void *library = dlopen(direct_library, RTLD_NOW | RTLD_LOCAL);
+        if (!library) {
+            rt_log("[vulkan] cannot load MT8_VULKAN_DIRECT_LIBRARY %s: %s\n", direct_library, dlerror());
+        } else {
+            host_get_instance_proc_addr = (PFN_vkGetInstanceProcAddr)dlsym(library, "vkGetInstanceProcAddr");
+            if (host_get_instance_proc_addr) {
+                rt_log("[vulkan] direct library %s\n", direct_library);
+                return;
+            }
+            rt_log("[vulkan] %s has no vkGetInstanceProcAddr\n", direct_library);
+        }
+    }
     const char *driver_dir = getenv("VK_DRIVER_FILES") || getenv("VK_ICD_FILENAMES") ? NULL : bundled_kosmickrisp();
     char icd_path[PATH_MAX];
     char loader[PATH_MAX] = "";
@@ -1026,6 +1042,31 @@ static int dump_draw_for_bind_point(uint64_t command_buffer, uint64_t count, uin
     return skip;
 }
 uint32_t *spv_fix_atomic_resets(const uint32_t *code, size_t words, size_t *out_words, int *nfixed);
+// MT8_SHADER_DUMP_DIR=dir: keep each distinct guest SPIR-V module under its FNV-1a 64-bit hash while the
+// historical/Vulkan backend runs, so the guest AOT shader library can be generated from the user's own copy.
+static void mt8_capture_shader_spirv(const VkShaderModuleCreateInfo *create_info) {
+    const char *dir = getenv("MT8_SHADER_DUMP_DIR");
+    if (!dir || !*dir || !create_info || !create_info->pCode || create_info->codeSize < 20)
+        return;
+    uint64_t hash = 1469598103934665603ull;
+    const unsigned char *bytes = (const unsigned char *)create_info->pCode;
+    for (size_t i = 0; i < create_info->codeSize; i++) {
+        hash ^= bytes[i];
+        hash *= 1099511628211ull;
+    }
+    char path[1200];
+    snprintf(path, sizeof path, "%s/%016llx.spv", dir, (unsigned long long)hash);
+    FILE *existing = fopen(path, "rb");
+    if (existing) {
+        fclose(existing);
+        return;
+    }
+    FILE *file = fopen(path, "wb");
+    if (!file)
+        return;
+    fwrite(create_info->pCode, 1, create_info->codeSize, file);
+    fclose(file);
+}
 static PFN_vkCreateShaderModule p_vkCreateShaderModule;
 void I_vulkan_1_dll_vkCreateShaderModule(CPU *c) {
     if (mt8_native_guest_mode()) {
@@ -1034,6 +1075,7 @@ void I_vulkan_1_dll_vkCreateShaderModule(CPU *c) {
     }
     VK_LOAD(vkCreateShaderModule, RET((uint32_t)VK_ERROR_INITIALIZATION_FAILED));
     const VkShaderModuleCreateInfo *create_info = PTR(A1);
+    mt8_capture_shader_spirv(create_info);
     // RT_VK_REPLACE=dir: a shader whose SPIR-V hashes (FNV-1a 64) to H is replaced by dir/H.spv if that exists
     static const char *replace_dir = (const char *)1;
     if (replace_dir == (const char *)1)
