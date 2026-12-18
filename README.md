@@ -2,6 +2,8 @@
 
 Experimental native Apple Silicon porting research for **DOOM: The Dark Ages (id Tech 8)**, building on NightSightProductions' Recomp-Framework.
 
+![DOOM Slayer — development capture](assets/screenshots/IMG_0667.png)
+
 ## Project goals
 
 - Native ARM64 execution on macOS through ahead-of-time recompilation.
@@ -14,6 +16,16 @@ Experimental native Apple Silicon porting research for **DOOM: The Dark Ages (id
 This branch is an experimental development branch, not a finished game port. The `mactech8-native-50fps` branch name identifies a performance-oriented development track; it is not a verified end-to-end gameplay benchmark. Native Steam executable validation remains an unresolved integration issue. No public release or installation procedure is claimed here.
 
 The primary development target is Apple Silicon macOS. Players must supply their own legally obtained game files. This is an independent, unofficial project and is not affiliated with id Software, Bethesda or Valve.
+
+## Development captures
+
+![DOOM: The Dark Ages title screen](assets/screenshots/IMG_2672.jpeg)
+
+*Photograph of the title screen showing 51 FPS at the time of capture; not a gameplay benchmark.*
+
+![In-game rendering capture](assets/screenshots/IMG_2671.jpeg)
+
+*In-game development capture. Performance varies by scene and build.*
 
 ## Upstream framework
 
