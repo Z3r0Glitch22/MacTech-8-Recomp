@@ -728,6 +728,12 @@ uint64_t mt8_rt_accel_gpu_resource_id_raw(MT8RTAccel accel);
 int mt8_rt_accel_sizes_used_raw(MT8RTAccel accel, MT8RTBuildSizes *out);
 int mt8_rt_cmd_copy_raw(void *mtl4_compute_encoder, MT8RTAccel src, MT8RTAccel dst, int compact, char *err, size_t err_cap);
 int mt8_rt_cmd_write_compacted_size_raw(void *mtl4_compute_encoder, MT8RTAccel accel, uint64_t dst_address, uint64_t dst_length, char *err, size_t err_cap);
+/* Create a raw (unregistered, caller-owned) BLAS/TLAS destination of `compacted_size`
+ * bytes for copyAndCompactAccelerationStructure targeting a raw source accel. */
+int mt8_rt_accel_create_compact_raw(MT8RTAccel src, uint64_t compacted_size, MT8RTAccel *out, char *err, size_t err_cap);
+/* Destroy a raw destination that was never submitted to the GPU (releases the residency
+ * membership and the caller's retained handle immediately). */
+void mt8_rt_accel_destroy_raw(MT8RTAccel accel);
 int mt8_rt_build_fast(void *mtl4_compute_encoder, MT8RTAccel accel, uint64_t scratch_address,
                       uint64_t scratch_length, char *err, size_t err_cap);
 int mt8_rt_tlas_create(MT8RTContext ctx, const MT8RTLASDesc *desc, uint32_t flags,

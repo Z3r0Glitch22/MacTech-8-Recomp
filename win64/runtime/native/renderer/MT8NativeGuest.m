@@ -40,9 +40,14 @@ static _Atomic int g_gpuTimeoutStreak = 0;
 static _Atomic uint64_t g_lastGovMs = 0;
 static _Atomic uint64_t g_lastCritLogMs = 0;
 static _Atomic int g_memGovCritical = 0;
+static _Atomic int g_memGovEmergency = 0;
 static _Atomic int g_forceMemReclaim = 0;
 static _Atomic uint32_t g_icbPurgeEpoch = 2;
 static _Atomic int g_heavyCmdCount;
+static _Atomic uint64_t g_compactSwaps, g_compactSavedBytes, g_compactInflightBytes;
+@class NGCommand;
+static void ng_compact_cancel_cmd_jobs(NGCommand *cmd);
+static void ng_rid_master_set(uint64_t token, uint64_t rid);
 static void ng_log_mem_snapshot(const char *tag);
 static void ng_memory_governor_tick(void);
 static void ng_command_cache_trim(NSUInteger keepLimit, BOOL purgeIdleChunks);
@@ -625,6 +630,7 @@ static uint64_t ng_hash_fnv(const void *data, size_t len) {
 @property (nonatomic, strong) NSArray *fences;
 @property (nonatomic, strong) NSArray *sems;
 @property (nonatomic, strong) NSData *semVals;
+@property (nonatomic, strong) NSArray *compactJobs;
 @property (nonatomic) BOOL done;
 @end
 @implementation NGSubmitBatch
@@ -653,6 +659,7 @@ static uint64_t ng_hash_fnv(const void *data, size_t len) {
 @property (nonatomic, strong) id<MTLComputePipelineState> sanitizeState;
 @property (nonatomic, strong) id<MTLComputePipelineState> icbEncodeState;
 @property (nonatomic, strong) id<MTLComputePipelineState> tlasConvertState;
+@property (nonatomic, strong) id<MTLBuffer> compactQueryBuf;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, id<MTLRenderPipelineState>> *clearPipelines;
 - (void)addResident:(id<MTLAllocation>)a;
 - (void)useResident:(id<MTLAllocation>)a;
@@ -681,7 +688,7 @@ static void ng_log_mem_snapshot(const char *tag) {
     ng_sys_mem_snapshot(&sw, &fm, &am);
     MT8RTStats rst; memset(&rst, 0, sizeof rst);
     if (g_ng_dev && g_ng_dev.rtCtx) mt8_rt_context_stats(g_ng_dev.rtCtx, &rst);
-    NG_LOG("MEMSNAP %s mtl_mb=%.0f maxws_mb=%.0f mem_live_mb=%.0f buf_live_mb=%.0f img_phys_mb=%.0f img_logical_mb=%.0f accel_live=%llu accel_mb=%.0f accel_retired=%llu recycle_mb=%.0f tlas_aux_mb=%.0f icb_live_mb=%.1f icb_chunks=%llu heavy=%d swap_mb=%.0f free_mb=%.0f avail_mb=%.0f fault=%d",
+    NG_LOG("MEMSNAP %s mtl_mb=%.0f maxws_mb=%.0f mem_live_mb=%.0f buf_live_mb=%.0f img_phys_mb=%.0f img_logical_mb=%.0f accel_live=%llu accel_mb=%.0f accel_retired=%llu recycle_mb=%.0f tlas_aux_mb=%.0f icb_live_mb=%.1f icb_chunks=%llu heavy=%d ascomp_swaps=%llu ascomp_saved_mb=%.1f ascomp_inflight_mb=%.1f swap_mb=%.0f free_mb=%.0f avail_mb=%.0f fault=%d",
            tag ? tag : "?",
            g_mtl_device ? (double)g_mtl_device.currentAllocatedSize / 1e6 : 0.0,
            g_mtl_device ? (double)g_mtl_device.recommendedMaxWorkingSetSize / 1e6 : 0.0,
@@ -693,6 +700,8 @@ static void ng_log_mem_snapshot(const char *tag) {
            (double)rst.accel_recycle_bytes / 1e6, (double)atomic_load(&g_dbg_live_tlas_aux_bytes) / 1e6,
            (double)atomic_load(&g_dbg_live_icb_bytes) / 1e6, (unsigned long long)atomic_load(&g_dbg_icb_chunks),
            (int)atomic_load(&g_heavyCmdCount),
+           (unsigned long long)atomic_load(&g_compactSwaps), (double)atomic_load(&g_compactSavedBytes) / 1e6,
+           (double)atomic_load(&g_compactInflightBytes) / 1e6,
            (double)sw / (1024.0 * 1024.0), (double)fm, (double)am, (int)atomic_load(&g_gpuFault));
 }
 static void ng_memory_governor_tick(void) {
@@ -714,20 +723,34 @@ static void ng_memory_governor_tick(void) {
      * of ~1 GB before the game starts, so swap thresholds must sit above that baseline. */
     BOOL over = (mtl > maxws * 68 / 100) || (sw > (2048ull << 20)) || (am < 2048ull);
     BOOL criticalNow = (mtl > maxws * 72 / 100) || (sw > (3072ull << 20)) || (am < 1280ull);
+    BOOL emergency = (mtl > maxws * 85 / 100) || (sw > (2560ull << 20)) || (am < 768ull);
     int wasCrit = atomic_load_explicit(&g_memGovCritical, memory_order_relaxed);
-    BOOL critical = criticalNow || forced ||
+    int wasEm = atomic_load_explicit(&g_memGovEmergency, memory_order_relaxed);
+    BOOL critical = criticalNow || forced || emergency ||
                     (wasCrit && ((mtl > maxws * 69 / 100) || (sw > (3072ull << 20)) || (am < 1536ull)));
     int prevCrit = atomic_exchange(&g_memGovCritical, critical ? 1 : 0);
+    int prevEm = atomic_exchange(&g_memGovEmergency, emergency ? 1 : 0);
     BOOL entered = critical && !prevCrit;
+    BOOL emEntered = emergency && !prevEm;
+    uint32_t epBumped = 0;
+    if (entered || emEntered) epBumped = atomic_fetch_add(&g_icbPurgeEpoch, 1) + 1;
     if (entered) {
-        uint32_t ep = atomic_fetch_add(&g_icbPurgeEpoch, 1) + 1;
-        NG_LOG("MEMGOV critical enter mtl_mb=%.0f/%.0f swap_mb=%.0f avail_mb=%.0f icb_live_mb=%.1f heavy=%d icb_epoch=%u forced=%d",
+        NG_LOG("MEMGOV critical enter mtl_mb=%.0f/%.0f swap_mb=%.0f avail_mb=%.0f icb_live_mb=%.1f heavy=%d icb_epoch=%u forced=%d emergency=%d ascomp_swaps=%llu ascomp_saved_mb=%.1f",
                (double)mtl / 1e6, (double)maxws / 1e6, (double)sw / (1024.0 * 1024.0), (double)am,
-               (double)atomic_load(&g_dbg_live_icb_bytes) / 1e6, (int)atomic_load(&g_heavyCmdCount), ep, forced);
+               (double)atomic_load(&g_dbg_live_icb_bytes) / 1e6, (int)atomic_load(&g_heavyCmdCount),
+               epBumped ? epBumped : atomic_load(&g_icbPurgeEpoch), forced, emergency ? 1 : 0,
+               (unsigned long long)atomic_load(&g_compactSwaps), (double)atomic_load(&g_compactSavedBytes) / 1e6);
+    }
+    if (emEntered && !entered) {
+        NG_LOG("MEMGOV emergency enter mtl_mb=%.0f/%.0f swap_mb=%.0f avail_mb=%.0f icb_live_mb=%.1f heavy=%d icb_epoch=%u ascomp_swaps=%llu ascomp_saved_mb=%.1f",
+               (double)mtl / 1e6, (double)maxws / 1e6, (double)sw / (1024.0 * 1024.0), (double)am,
+               (double)atomic_load(&g_dbg_live_icb_bytes) / 1e6, (int)atomic_load(&g_heavyCmdCount),
+               epBumped ? epBumped : atomic_load(&g_icbPurgeEpoch),
+               (unsigned long long)atomic_load(&g_compactSwaps), (double)atomic_load(&g_compactSavedBytes) / 1e6);
     }
     BOOL critLog = NO;
     uint64_t lastCL = atomic_load_explicit(&g_lastCritLogMs, memory_order_relaxed);
-    if (critical && (entered || forced || now - lastCL >= 2000ull)) {
+    if (critical && (entered || emEntered || forced || now - lastCL >= 2000ull)) {
         if (atomic_compare_exchange_strong(&g_lastCritLogMs, &lastCL, now)) critLog = YES;
     }
     if (over || critical) {
@@ -740,18 +763,19 @@ static void ng_memory_governor_tick(void) {
                 mt8_rt_context_trim(g_ng_dev.rtCtx, &freed);
             }
             [g_ngResLock unlock];
-            if (freed) NG_LOG("MEMGOV trimmed_rt_cache_mb=%.1f", (double)freed / 1e6);
+            if (freed + (1ull << 20) >= (8ull << 20)) NG_LOG("MEMGOV trimmed_rt_cache_mb=%.1f", (double)freed / 1e6);
         }
         if (critical) {
-            /* Under working-set pressure release older idle command-buffer pools (their MTL4
-             * allocator / command-buffer / argument-table backing stores are not part of the
-             * engine's resource accounting) and re-pack idle ICB/arena chunks once per epoch. */
-            ng_command_cache_trim(16, YES);
+            /* Under working-set pressure release older idle command-buffer pools and re-pack
+             * idle ICB/arena chunks once per pressure epoch. Emergency pressure (>=85% of the
+             * recommended working set, low available memory, or heavy swap) keeps a tighter
+             * idle command-cache limit and forces an epoch re-pack on entry. */
+            ng_command_cache_trim(emergency ? 8 : 16, YES);
         }
         static _Atomic int trims;
         int tr = atomic_fetch_add(&trims, 1) + 1;
-        if (critLog || tr <= 24 || forced) {
-            ng_log_mem_snapshot(critical ? "MEMGOV-CRIT" : "MEMGOV");
+        if (critLog || tr <= 24 || forced || emEntered) {
+            ng_log_mem_snapshot(emergency ? "MEMGOV-EMERG" : (critical ? "MEMGOV-CRIT" : "MEMGOV"));
         }
     } else if (prevCrit) {
         ng_log_mem_snapshot("MEMGOV-CLEAR");
@@ -1277,6 +1301,7 @@ typedef struct NGDescCacheEnt {
 @property (nonatomic) MTLScissorRect encSc;
 @property (nonatomic) uint32_t encSref;
 @property (nonatomic, strong) id<MTLComputePipelineState> encCompPipe;
+@property (nonatomic, strong) NSMutableArray *compactQueryJobs, *compactCopyJobs;
 @property (nonatomic) uint32_t profN;
 @property (nonatomic) uint64_t profCurTag, profCompTag, profPassTag;
 @property (nonatomic, strong) id<MTL4CounterHeap> profHeap;
@@ -1318,6 +1343,7 @@ static void ng_dc_flush(NGCommand *cmd);
     return self;
 }
 - (void)dealloc {
+    if (self.compactQueryJobs.count || self.compactCopyJobs.count) ng_compact_cancel_cmd_jobs(self);
     NGDevice *dev = _device;
     atomic_fetch_add(&g_dbg_cmd_freed, 1);
     if (atomic_load(&g_dbg_cmd_live)) atomic_fetch_sub(&g_dbg_cmd_live, 1);
@@ -1515,6 +1541,7 @@ static void ng_dc_flush(NGCommand *cmd);
     self.encCompPipe = nil;
 }
 - (void)resetRecord {
+    if (self.compactQueryJobs.count || self.compactCopyJobs.count) ng_compact_cancel_cmd_jobs(self);
     self.recording = YES; self.ended = NO;
     [self.pendingDC removeAllObjects];
     asDirty = NO; asBlasDirty = NO; encWritesDirty = NO;
@@ -1847,7 +1874,7 @@ static void ng_command_cache_trim(NSUInteger keepLimit, BOOL purgeIdleChunks) {
     }
     pthread_mutex_unlock(&g_heavyCmdLock);
     uint64_t mtlAfter = g_mtl_device ? g_mtl_device.currentAllocatedSize : 0;
-    BOOL pressureTrim = atomic_load_explicit(&g_memGovCritical, memory_order_relaxed) != 0 || keepLimit < NG_HEAVY_CMD_LIMIT;
+    BOOL pressureTrim = keepLimit < NG_HEAVY_CMD_LIMIT;
     if (freedTotal > (8ull << 20) || (released > 0 && pressureTrim))
         NG_LOG("MEMGOV command caches released=%lu purged=%lu freed_mb=%.1f mtl_before_mb=%.0f mtl_after_mb=%.0f heavy=%d keep=%lu icb_live_mb=%.1f",
                (unsigned long)released, (unsigned long)purged, (double)freedTotal / 1e6,
@@ -2066,9 +2093,479 @@ static MTLTextureDescriptor *ng_texture_desc(const VkImageCreateInfo *ci) {
 @property (nonatomic) BOOL blasDiagValid;
 @property (nonatomic) uint64_t blasCacheKey, blasCacheH1, blasCacheH2;
 @property (nonatomic) BOOL blasCacheValid;
+@property (nonatomic) uint64_t buildSeq, lastBuildFrame, compactRetryFrame, compactPendingSeq;
+@property (nonatomic) BOOL compactPending, compactDisabled, compactCompleted;
 @end
 @implementation NGAccel
 @end
+
+// ---------------------------------------------------------------------------
+// Automatic static-BLAS compaction (memory-pressure prevention)
+//
+// Every newly created BLAS gets one GPU compacted-size query encoded after its
+// build. When that frame's feedback completes, the size is read on the CPU and
+// the BLAS is compacted asynchronously: allocate a smaller destination, encode
+// copyAndCompactAccelerationStructure into a later command buffer, then swap the
+// native handle behind the engine's stable token/resource-ID mapping. Cold
+// (once-built) acceleration structures shrink without touching engine state or
+// rendering quality; rapidly rebuilt dynamic BLAS are skipped.
+// ---------------------------------------------------------------------------
+typedef NS_ENUM(int, NGCompactJobState) {
+    NGCS_QUERY_ENCODED = 0,
+    NGCS_QUERY_RESULT = 1,
+    NGCS_COPY_READY = 2,
+    NGCS_COPY_ENCODED = 3,
+};
+@interface NGCompactJob : NSObject
+@property (nonatomic) uint64_t token, buildSeq, fullSize, compactSize;
+@property (nonatomic) void *sourceNative, *dstNative;
+@property (nonatomic) int kind; // 0 = compacted-size query, 1 = copy/compact
+@property (nonatomic) int state;
+@property (nonatomic) int querySlot;
+@property (atomic) int queryDone, queryErr, copyDone, copyErr;
+@end
+@implementation NGCompactJob
+- (instancetype)init { self = [super init]; if (self) { _querySlot = -1; } return self; }
+@end
+
+#define NG_COMPACT_QUERY_SLOTS 8192u
+#define NG_COMPACT_MIN_FULL (64ull * 1024ull)
+#define NG_COMPACT_COPY_PER_CMD 32u
+static pthread_mutex_t g_compactLock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
+static NSMutableArray<NGCompactJob *> *g_compactJobs = nil;
+static NSMutableArray<NGCompactJob *> *g_compactReady = nil;
+static uint8_t g_compactSlotUsed[NG_COMPACT_QUERY_SLOTS];
+static _Atomic uint64_t g_compactFrame = 0;
+static _Atomic uint64_t g_compactQueries, g_compactCopies, g_compactAllocs, g_compactCancels, g_compactActiveQueries;
+static int g_compactMaxInflightMB = 128;
+static int g_compactDisabled = -1;
+
+static int ng_compact_is_disabled(void) {
+    if (g_compactDisabled < 0) {
+        const char *v = getenv("MT8_AS_COMPACT");
+        g_compactDisabled = (v && !strcmp(v, "0")) ? 1 : 0;
+        const char *m = getenv("MT8_AS_COMPACT_MB");
+        if (m && *m) { int x = atoi(m); if (x >= 16 && x <= 512) g_compactMaxInflightMB = x; }
+        if (g_compactDisabled) NG_LOG("ASCOMPACT disabled by MT8_AS_COMPACT=0");
+        else NG_LOG("ASCOMPACT enabled max_inflight_mb=%d", g_compactMaxInflightMB);
+    }
+    return g_compactDisabled;
+}
+static int ng_compact_slot_alloc(void) {
+    for (uint32_t i = 0; i < NG_COMPACT_QUERY_SLOTS; i++)
+        if (!g_compactSlotUsed[i]) { g_compactSlotUsed[i] = 1; return (int)i; }
+    return -1;
+}
+static void ng_compact_slot_free(int slot) {
+    if (slot >= 0 && (uint32_t)slot < NG_COMPACT_QUERY_SLOTS) g_compactSlotUsed[slot] = 0;
+}
+static id<MTLBuffer> ng_compact_query_buffer(void) {
+    NGDevice *dev = g_ng_dev;
+    if (!dev || !dev.dev) return nil;
+    if (!dev.compactQueryBuf) {
+        id<MTLBuffer> qb = [dev.dev newBufferWithLength:(NSUInteger)NG_COMPACT_QUERY_SLOTS * 8u
+                                                options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        if (!qb) return nil;
+        memset(qb.contents, 0, (size_t)NG_COMPACT_QUERY_SLOTS * 8u);
+        dev.compactQueryBuf = qb;
+        [dev addResident:(id<MTLAllocation>)qb];
+    }
+    return dev.compactQueryBuf;
+}
+static NGAccel *ng_compact_lookup_locked(uint64_t token) {
+    if (!token || !g_ngAccelByToken) return nil;
+    id o = g_ngAccelByToken[@(token)];
+    return [o isKindOfClass:[NGAccel class]] ? (NGAccel *)o : nil;
+}
+static void ng_compact_schedule_query(NGCommand *cmd, NGAccel *dst, MT8RTAccel na,
+                                      id<MTL4ComputeCommandEncoder> enc) {
+    if (ng_compact_is_disabled() || !cmd || !dst || !na || !enc || !dst.token) return;
+    uint64_t full = mt8_rt_accel_size_raw(na);
+    if (full < NG_COMPACT_MIN_FULL) return;
+    id<MTLBuffer> qb = ng_compact_query_buffer();
+    if (!qb) return;
+    pthread_mutex_lock(&g_compactLock);
+    uint64_t frame = atomic_load_explicit(&g_compactFrame, memory_order_relaxed);
+    if (dst.compactPending || dst.compactDisabled || frame < dst.compactRetryFrame) {
+        pthread_mutex_unlock(&g_compactLock); return;
+    }
+    int slot = ng_compact_slot_alloc();
+    if (slot < 0) { pthread_mutex_unlock(&g_compactLock); return; }
+    [enc barrierAfterEncoderStages:(MTLStageAccelerationStructure | MTLStageDispatch | MTLStageBlit)
+                beforeEncoderStages:MTLStageAccelerationStructure visibilityOptions:MTL4VisibilityOptionDevice];
+    char err[256] = {0};
+    int rc = mt8_rt_cmd_write_compacted_size_raw((__bridge void *)enc, na,
+                                                qb.gpuAddress + (uint64_t)slot * 8ull, 8ull, err, sizeof err);
+    if (rc != MT8_RT_OK) {
+        ng_compact_slot_free(slot);
+        static _Atomic int qfail; if (atomic_fetch_add(&qfail, 1) < 4) NG_LOG("ASCOMPACT query encode failed: %s", err);
+        pthread_mutex_unlock(&g_compactLock); return;
+    }
+    [enc barrierAfterEncoderStages:MTLStageAccelerationStructure
+                beforeEncoderStages:(MTLStageAccelerationStructure | MTLStageDispatch | MTLStageBlit)
+                  visibilityOptions:MTL4VisibilityOptionDevice];
+    NGCompactJob *job = [NGCompactJob new];
+    job.kind = 0; job.token = dst.token; job.buildSeq = dst.buildSeq; job.fullSize = full;
+    job.sourceNative = na; job.querySlot = slot; job.state = NGCS_QUERY_ENCODED;
+    dst.compactPending = YES; dst.compactPendingSeq = dst.buildSeq;
+    if (!g_compactJobs) g_compactJobs = [NSMutableArray new];
+    [g_compactJobs addObject:job];
+    if (!cmd.compactQueryJobs) cmd.compactQueryJobs = [NSMutableArray new];
+    [cmd.compactQueryJobs addObject:job];
+    uint64_t qn = atomic_fetch_add(&g_compactQueries, 1) + 1;
+    atomic_fetch_add(&g_compactActiveQueries, 1);
+    if (qn <= 4 || (qn % 1000) == 0)
+        NG_LOG("ASCOMPACT query sched n=%llu token=0x%llx full_mb=%.2f slot=%d cmd=%p",
+               (unsigned long long)qn, (unsigned long long)dst.token, (double)full / 1e6, slot, cmd);
+    pthread_mutex_unlock(&g_compactLock);
+}
+static void ng_compact_on_blas_built(NGCommand *cmd, NGAccel *dst, MT8RTAccel na,
+                                     id<MTL4ComputeCommandEncoder> enc) {
+    if (!dst || !na) return;
+    uint64_t frame = atomic_load_explicit(&g_compactFrame, memory_order_relaxed);
+    uint64_t prev = dst.lastBuildFrame;
+    dst.buildSeq++;
+    dst.lastBuildFrame = frame;
+    dst.compactCompleted = NO;
+    if (ng_compact_is_disabled()) return;
+    BOOL first = (dst.buildSeq == 1);
+    BOOL coldRebuild = (prev != 0 && frame > prev + 30ull);
+    if (!first && !coldRebuild) return;
+    if (mt8_rt_accel_size_raw(na) < NG_COMPACT_MIN_FULL) return;
+    ng_compact_schedule_query(cmd, dst, na, enc);
+}
+static void ng_compact_remove_arrays_locked(NGCompactJob *job) {
+    if (g_compactJobs) [g_compactJobs removeObjectIdenticalTo:job];
+    if (g_compactReady) [g_compactReady removeObjectIdenticalTo:job];
+}
+static void ng_compact_cancel_job_locked(NGCompactJob *job, BOOL sourceChanged, BOOL gpuMayHold) {
+    if (!job || job.state < 0) return;
+    if (job.querySlot >= 0) {
+        ng_compact_slot_free(job.querySlot); job.querySlot = -1;
+        uint64_t aq = atomic_load(&g_compactActiveQueries);
+        if (aq) atomic_fetch_sub(&g_compactActiveQueries, 1);
+    }
+    int oldState = job.state;
+    if (job.dstNative) {
+        void *dst = job.dstNative;
+        job.dstNative = NULL;
+        if (gpuMayHold && oldState == NGCS_COPY_ENCODED) (void)mt8_rt_accel_retire_raw(dst);
+        else mt8_rt_accel_destroy_raw(dst);
+        uint64_t charged = job.compactSize;
+        uint64_t cur = atomic_load(&g_compactInflightBytes);
+        if (charged <= cur) atomic_fetch_sub(&g_compactInflightBytes, charged); else atomic_store(&g_compactInflightBytes, 0);
+    }
+    job.state = -1;
+    job.sourceNative = NULL;
+    ng_compact_remove_arrays_locked(job);
+    uint64_t cn = atomic_fetch_add(&g_compactCancels, 1) + 1;
+    if (cn <= 8) NG_LOG("ASCOMPACT cancel n=%llu token=0x%llx old_state=%d src_changed=%d gpu_hold=%d inflight_mb=%.2f",
+                         (unsigned long long)cn, (unsigned long long)job.token, oldState, sourceChanged ? 1 : 0,
+                         gpuMayHold ? 1 : 0, (double)atomic_load(&g_compactInflightBytes) / 1e6);
+    if (job.token) {
+        [g_ngResLock lock];
+        NGAccel *a = ng_compact_lookup_locked(job.token);
+        if (a) {
+            if (a.compactPending && a.compactPendingSeq == job.buildSeq) a.compactPending = NO;
+            if (sourceChanged) a.compactRetryFrame = atomic_load_explicit(&g_compactFrame, memory_order_relaxed) + 120ull;
+        }
+        [g_ngResLock unlock];
+    }
+}
+static void ng_compact_cancel_cmd_jobs(NGCommand *cmd) {
+    if (!cmd) return;
+    NSArray *qs = cmd.compactQueryJobs.count ? [cmd.compactQueryJobs copy] : nil;
+    NSArray *cs = cmd.compactCopyJobs.count ? [cmd.compactCopyJobs copy] : nil;
+    if (!qs && !cs) return;
+    cmd.compactQueryJobs = nil; cmd.compactCopyJobs = nil;
+    pthread_mutex_lock(&g_compactLock);
+    for (NGCompactJob *j in qs) ng_compact_cancel_job_locked(j, NO, NO);
+    for (NGCompactJob *j in cs) ng_compact_cancel_job_locked(j, NO, NO);
+    pthread_mutex_unlock(&g_compactLock);
+}
+static void ng_compact_batch_finished(NSArray *jobs, BOOL failed) {
+    if (!jobs.count) return;
+    static _Atomic int bflog;
+    if (atomic_fetch_add(&bflog, 1) < 8) NG_LOG("ASCOMPACT batch finish jobs=%lu failed=%d", (unsigned long)jobs.count, failed ? 1 : 0);
+    for (NGCompactJob *j in jobs) {
+        if (![j isKindOfClass:[NGCompactJob class]]) continue;
+        if (j.kind == 0) { j.queryErr = failed ? 1 : 0; j.queryDone = 1; }
+        else { j.copyErr = failed ? 1 : 0; j.copyDone = 1; }
+    }
+}
+static void ng_compact_process(NGDevice *dev) {
+    if (!dev || !g_mtl_device) return;
+    if (ng_compact_is_disabled()) return;
+    atomic_fetch_add_explicit(&g_compactFrame, 1, memory_order_relaxed);
+    pthread_mutex_lock(&g_compactLock);
+    if (!g_compactJobs || !g_compactJobs.count) { pthread_mutex_unlock(&g_compactLock); return; }
+    NSArray<NGCompactJob *> *snap = [g_compactJobs copy];
+    uint64_t maxws = dev.dev.recommendedMaxWorkingSetSize ? dev.dev.recommendedMaxWorkingSetSize : (16ull << 30);
+    uint64_t budget = (uint64_t)g_compactMaxInflightMB << 20;
+    for (NGCompactJob *job in snap) {
+        if (job.state < 0) continue;
+        if (job.state == NGCS_QUERY_ENCODED) {
+            if (!job.queryDone) continue;
+            int qerr = job.queryErr;
+            int slot = job.querySlot;
+            uint64_t compacted = 0;
+            if (!qerr && slot >= 0 && dev.compactQueryBuf)
+                compacted = __atomic_load_n((const uint64_t *)((const uint8_t *)dev.compactQueryBuf.contents + (size_t)slot * 8u), __ATOMIC_ACQUIRE);
+            if (slot >= 0) {
+                ng_compact_slot_free(slot); job.querySlot = -1;
+                uint64_t aq = atomic_load(&g_compactActiveQueries);
+                if (aq) atomic_fetch_sub(&g_compactActiveQueries, 1);
+            }
+            job.queryDone = 0;
+            [g_ngResLock lock];
+            NGAccel *a = ng_compact_lookup_locked(job.token);
+            BOOL valid = a && a.native == job.sourceNative && a.buildSeq == job.buildSeq;
+            [g_ngResLock unlock];
+            static _Atomic int qrlog;
+            if (atomic_fetch_add(&qrlog, 1) < 12)
+                NG_LOG("ASCOMPACT query result token=0x%llx full_mb=%.2f compacted_mb=%.2f qerr=%d valid=%d", (unsigned long long)job.token,
+                       (double)job.fullSize / 1e6, (double)compacted / 1e6, qerr, valid ? 1 : 0);
+            if (!valid) { ng_compact_cancel_job_locked(job, YES, NO); continue; }
+            uint64_t minSave = MAX(16ull * 1024ull, job.fullSize / 100ull);
+            if (qerr) {
+                ng_compact_cancel_job_locked(job, NO, NO);
+                [g_ngResLock lock]; NGAccel *qa = ng_compact_lookup_locked(job.token); if (qa) qa.compactRetryFrame = atomic_load_explicit(&g_compactFrame, memory_order_relaxed) + 120ull; [g_ngResLock unlock];
+                continue;
+            }
+            if (compacted < 1024ull || compacted > job.fullSize || compacted + minSave > job.fullSize) {
+                [g_ngResLock lock]; NGAccel *qa = ng_compact_lookup_locked(job.token); if (qa) qa.compactCompleted = YES; [g_ngResLock unlock];
+                ng_compact_cancel_job_locked(job, NO, NO); continue;
+            }
+            job.compactSize = compacted;
+            job.state = NGCS_QUERY_RESULT;
+        }
+        if (job.state == NGCS_QUERY_RESULT) {
+            [g_ngResLock lock];
+            NGAccel *a = ng_compact_lookup_locked(job.token);
+            BOOL valid = a && a.native == job.sourceNative && a.buildSeq == job.buildSeq;
+            [g_ngResLock unlock];
+            if (!valid) { ng_compact_cancel_job_locked(job, YES, NO); continue; }
+            uint64_t infl = atomic_load(&g_compactInflightBytes);
+            if (infl > 0 && infl + job.compactSize > budget) continue;
+            uint64_t mtl = dev.dev.currentAllocatedSize;
+            if (mtl && mtl + job.compactSize + (32ull << 20) > maxws) continue;
+            char err[256] = {0};
+            MT8RTAccel dst = NULL;
+            [g_ngResLock lock];
+            int rc = mt8_rt_accel_create_compact_raw(job.sourceNative, job.compactSize, &dst, err, sizeof err);
+            [g_ngResLock unlock];
+            if (rc != MT8_RT_OK || !dst) {
+                static _Atomic int afail; if (atomic_fetch_add(&afail, 1) < 4) NG_LOG("ASCOMPACT destination alloc failed: %s", err);
+                ng_compact_cancel_job_locked(job, NO, NO); continue;
+            }
+            job.dstNative = dst;
+            atomic_fetch_add(&g_compactInflightBytes, job.compactSize);
+            uint64_t an = atomic_fetch_add(&g_compactAllocs, 1) + 1;
+            if (an <= 8) NG_LOG("ASCOMPACT dst alloc n=%llu token=0x%llx compact_mb=%.2f infl_mb=%.2f",
+                                 (unsigned long long)an, (unsigned long long)job.token, (double)job.compactSize / 1e6,
+                                 (double)atomic_load(&g_compactInflightBytes) / 1e6);
+            job.state = NGCS_COPY_READY;
+            if (!g_compactReady) g_compactReady = [NSMutableArray new];
+            [g_compactReady addObject:job];
+        }
+        if (job.state == NGCS_COPY_ENCODED) {
+            if (!job.copyDone) continue;
+            int cerr = job.copyErr;
+            job.copyDone = 0;
+            void *oldDst = job.dstNative;
+            job.dstNative = NULL;
+            uint64_t charged = job.compactSize;
+            BOOL swapped = NO, srcChanged = NO, srcMissing = NO;
+            if (!cerr) {
+                [g_ngResLock lock];
+                NGAccel *a = ng_compact_lookup_locked(job.token);
+                if (a && a.native == job.sourceNative && a.buildSeq == job.buildSeq) {
+                    void *old = a.native;
+                    a.native = oldDst;
+                    a.nativeSize = mt8_rt_accel_size_raw(oldDst);
+                    a.rid = mt8_rt_accel_gpu_resource_id_raw(oldDst);
+                    if (a.token) ng_rid_master_set(a.token, a.rid);
+                    a.compactPending = NO; a.compactPendingSeq = 0; a.compactCompleted = YES;
+                    oldDst = NULL;
+                    atomic_fetch_add(&g_ngAccelEpoch, 1);
+                    if (old) (void)mt8_rt_accel_retire_raw(old);
+                    swapped = YES;
+                } else if (a) { srcChanged = YES; } else { srcMissing = YES; }
+                [g_ngResLock unlock];
+            }
+            if (swapped) {
+                uint64_t cur = atomic_load(&g_compactInflightBytes);
+                if (charged <= cur) atomic_fetch_sub(&g_compactInflightBytes, charged); else atomic_store(&g_compactInflightBytes, 0);
+                uint64_t saved = job.fullSize > job.compactSize ? job.fullSize - job.compactSize : 0;
+                atomic_fetch_add(&g_compactSavedBytes, saved);
+                uint64_t sw = atomic_fetch_add(&g_compactSwaps, 1) + 1;
+                if (sw <= 8 || (sw % 200) == 0)
+                    NG_LOG("ASCOMPACT swapped=%llu token=0x%llx full_mb=%.1f compact_mb=%.1f saved_mb=%.1f total_saved_gb=%.2f inflight_mb=%.1f",
+                           (unsigned long long)sw, (unsigned long long)job.token,
+                           (double)job.fullSize / 1e6, (double)job.compactSize / 1e6,
+                           (double)saved / 1e6, (double)atomic_load(&g_compactSavedBytes) / 1e9,
+                           (double)atomic_load(&g_compactInflightBytes) / 1e6);
+            } else {
+                if (oldDst) {
+                    if (cerr) (void)mt8_rt_accel_retire_raw(oldDst);
+                    else mt8_rt_accel_destroy_raw(oldDst);
+                }
+                uint64_t cur = atomic_load(&g_compactInflightBytes);
+                if (charged <= cur) atomic_fetch_sub(&g_compactInflightBytes, charged); else atomic_store(&g_compactInflightBytes, 0);
+                if (srcChanged) {
+                    [g_ngResLock lock];
+                    NGAccel *a = ng_compact_lookup_locked(job.token);
+                    if (a) {
+                        if (a.compactPending && a.compactPendingSeq == job.buildSeq) a.compactPending = NO;
+                        a.compactRetryFrame = atomic_load_explicit(&g_compactFrame, memory_order_relaxed) + 120ull;
+                    }
+                    [g_ngResLock unlock];
+                } else if (srcMissing) {
+                    // token disappeared: nothing to clear
+                } else if (cerr) {
+                    [g_ngResLock lock];
+                    NGAccel *a = ng_compact_lookup_locked(job.token);
+                    if (a && a.compactPending && a.compactPendingSeq == job.buildSeq) a.compactPending = NO;
+                    [g_ngResLock unlock];
+                } else {
+                    [g_ngResLock lock];
+                    NGAccel *a = ng_compact_lookup_locked(job.token);
+                    if (a && a.compactPending && a.compactPendingSeq == job.buildSeq) a.compactPending = NO;
+                    [g_ngResLock unlock];
+                }
+                atomic_fetch_add(&g_compactCancels, 1);
+            }
+            job.state = -1;
+            job.sourceNative = NULL;
+            ng_compact_remove_arrays_locked(job);
+        }
+    }
+    pthread_mutex_unlock(&g_compactLock);
+}
+static void ng_compact_inject(NGCommand *cmd) {
+    if (!cmd || !cmd.cb) return;
+    if (atomic_load(&g_gpuFault)) return;
+    if (ng_compact_is_disabled()) return;
+    pthread_mutex_lock(&g_compactLock);
+    NSMutableArray<NGCompactJob *> *cand = [NSMutableArray new];
+    if (g_compactReady.count) {
+        NSArray<NGCompactJob *> *readySnap = [g_compactReady copy];
+        for (NGCompactJob *job in readySnap) {
+            if (cand.count >= NG_COMPACT_COPY_PER_CMD) break;
+            if (job.state != NGCS_COPY_READY) continue;
+            [g_ngResLock lock];
+            NGAccel *a = ng_compact_lookup_locked(job.token);
+            BOOL valid = a && a.native == job.sourceNative && a.buildSeq == job.buildSeq;
+            [g_ngResLock unlock];
+            if (!valid) { ng_compact_cancel_job_locked(job, YES, NO); continue; }
+            [cand addObject:job];
+        }
+    }
+    /* Cold sweep: BLAS rebuilt during loading may not have a valid first-build query; periodically
+     * query any large settled BLAS that has not been compacted yet (bounded per submit). */
+    uint64_t frame = atomic_load_explicit(&g_compactFrame, memory_order_relaxed);
+    static uint64_t g_lastSweepFrame = UINT64_MAX;
+    NSMutableArray<NGCompactJob *> *sweep = nil;
+    uint64_t activeQ = atomic_load(&g_compactActiveQueries);
+    id<MTLBuffer> qb = nil;
+    if (g_lastSweepFrame != frame && activeQ < 128 && cand.count < NG_COMPACT_COPY_PER_CMD && g_ngAccelByToken.count) {
+        g_lastSweepFrame = frame;
+        qb = ng_compact_query_buffer();
+        if (qb) {
+            [g_ngResLock lock];
+            for (id o in g_ngAccelByToken.allValues) {
+                if (sweep.count >= 32) break;
+                if (![o isKindOfClass:[NGAccel class]]) continue;
+                NGAccel *a = (NGAccel *)o;
+                if (!a.native || !a.rawNative || !a.token) continue;
+                if (a.compactPending || a.compactDisabled || a.compactCompleted) continue;
+                if (a.buildSeq == 0 || frame <= a.lastBuildFrame + 24ull) continue;
+                if (frame < a.compactRetryFrame) continue;
+                if (a.nativeSize < NG_COMPACT_MIN_FULL) continue;
+                int slot = ng_compact_slot_alloc();
+                if (slot < 0) break;
+                NGCompactJob *job = [NGCompactJob new];
+                job.kind = 0; job.token = a.token; job.buildSeq = a.buildSeq; job.fullSize = a.nativeSize;
+                job.sourceNative = a.native; job.querySlot = slot; job.state = NGCS_QUERY_ENCODED;
+                a.compactPending = YES; a.compactPendingSeq = a.buildSeq;
+                if (!sweep) sweep = [NSMutableArray new];
+                [sweep addObject:job];
+                atomic_fetch_add(&g_compactActiveQueries, 1);
+            }
+            if (sweep.count) {
+                static _Atomic int swlog;
+                if (atomic_fetch_add(&swlog, 1) < 4)
+                    NG_LOG("ASCOMPACT sweep batch queries=%lu frame=%llu", (unsigned long)sweep.count, (unsigned long long)frame);
+            }
+            [g_ngResLock unlock];
+        }
+    }
+    if (!cand.count && !sweep.count) { pthread_mutex_unlock(&g_compactLock); return; }
+    id<MTL4ComputeCommandEncoder> ce = nil;
+    @try { ce = [cmd.cb computeCommandEncoder]; } @catch (NSException *ex) { ce = nil; }
+    if (!ce) {
+        for (NGCompactJob *job in sweep) ng_compact_cancel_job_locked(job, NO, NO);
+        pthread_mutex_unlock(&g_compactLock); return;
+    }
+    BOOL anyCopy = NO, anyQuery = NO;
+    if (sweep.count) {
+        [ce barrierAfterEncoderStages:(MTLStageAccelerationStructure | MTLStageDispatch | MTLStageBlit)
+                    beforeEncoderStages:MTLStageAccelerationStructure visibilityOptions:MTL4VisibilityOptionDevice];
+        for (NGCompactJob *job in sweep) {
+            char err[256] = {0};
+            id<MTLBuffer> qbuf = g_ng_dev.compactQueryBuf ?: qb;
+            int rc = qbuf ? mt8_rt_cmd_write_compacted_size_raw((__bridge void *)ce, job.sourceNative,
+                                                               qbuf.gpuAddress + (uint64_t)job.querySlot * 8ull, 8ull, err, sizeof err)
+                          : -999;
+            if (rc != MT8_RT_OK) {
+                static _Atomic int sqfail; if (atomic_fetch_add(&sqfail, 1) < 4) NG_LOG("ASCOMPACT sweep query encode failed: %s", err);
+                ng_compact_cancel_job_locked(job, NO, NO);
+                continue;
+            }
+            if (!g_compactJobs) g_compactJobs = [NSMutableArray new];
+            [g_compactJobs addObject:job];
+            if (!cmd.compactQueryJobs) cmd.compactQueryJobs = [NSMutableArray new];
+            [cmd.compactQueryJobs addObject:job];
+            uint64_t qn = atomic_fetch_add(&g_compactQueries, 1) + 1;
+            if (qn <= 4 || (qn % 1000) == 0)
+                NG_LOG("ASCOMPACT query sched sweep n=%llu token=0x%llx full_mb=%.2f slot=%d cmd=%p",
+                       (unsigned long long)qn, (unsigned long long)job.token, (double)job.fullSize / 1e6, job.querySlot, cmd);
+            anyQuery = YES;
+        }
+        if (anyQuery) {
+            [ce barrierAfterEncoderStages:MTLStageAccelerationStructure
+                        beforeEncoderStages:(MTLStageAccelerationStructure | MTLStageDispatch | MTLStageBlit)
+                          visibilityOptions:MTL4VisibilityOptionDevice];
+        }
+    }
+    for (NGCompactJob *job in cand) {
+        if (job.state != NGCS_COPY_READY) continue;
+        char err[256] = {0};
+        int rc = mt8_rt_cmd_copy_raw((__bridge void *)ce, job.sourceNative, job.dstNative, 1, err, sizeof err);
+        if (rc != MT8_RT_OK) {
+            static _Atomic int cfail; if (atomic_fetch_add(&cfail, 1) < 4) NG_LOG("ASCOMPACT copy encode failed: %s", err);
+            ng_compact_cancel_job_locked(job, NO, NO);
+            continue;
+        }
+        job.kind = 1;
+        job.state = NGCS_COPY_ENCODED;
+        job.copyDone = 0; job.copyErr = 0;
+        if (!cmd.compactCopyJobs) cmd.compactCopyJobs = [NSMutableArray new];
+        [cmd.compactCopyJobs addObject:job];
+        [g_compactReady removeObjectIdenticalTo:job];
+        uint64_t cp = atomic_fetch_add(&g_compactCopies, 1) + 1;
+        if (cp <= 8) NG_LOG("ASCOMPACT copy encoded n=%llu token=0x%llx compact_mb=%.2f cmd=%p",
+                             (unsigned long long)cp, (unsigned long long)job.token, (double)job.compactSize / 1e6, cmd);
+        anyCopy = YES;
+    }
+    if (anyCopy) {
+        [ce barrierAfterEncoderStages:MTLStageAccelerationStructure
+                    beforeEncoderStages:MTLStageAccelerationStructure
+                      visibilityOptions:MTL4VisibilityOptionDevice];
+    }
+    [ce endEncoding];
+    pthread_mutex_unlock(&g_compactLock);
+}
 
 static uint32_t ng_mask_from_flags(VkColorComponentFlags m) {
     uint32_t r = 0;
@@ -3475,6 +3972,7 @@ static void ng_fault_sweep_pending(NGDevice *dev, uint64_t skipSerial) {
     for (NGSubmitBatch *b in pend) {
         if (b.done) continue;
         b.done = YES;
+        if (b.compactJobs.count) ng_compact_batch_finished(b.compactJobs, YES);
         pthread_mutex_lock(&g_heavyCmdLock);
         for (NGCommand *c in b.cmds) { if (c->inFlight > 0) c->inFlight--; c->lockedBusy = NO; c->lastDoneSerial = 0; }
         pthread_mutex_unlock(&g_heavyCmdLock);
@@ -3502,9 +4000,10 @@ static void ng_latch_gpu_fault(NGDevice *dev, NSError *err, uint64_t serial, con
              * reclaim caches immediately and let subsequent frames submit instead of permanently
              * latching GPUFAULT and freezing on the last frame. Only repeated consecutive failures
              * (8 with no successful commit in between) fall through to the fatal latch. */
+            uint32_t ep = atomic_fetch_add(&g_icbPurgeEpoch, 1) + 1;
             if (streak == 1 || streak == 2 || (streak % 4) == 0)
-                NG_LOG("GPUTIMEOUT recoverable serial=%llu code=%ld where=%s streak=%d - reclaiming caches and resuming submissions",
-                       (unsigned long long)serial, code, where ? where : "?", streak);
+                NG_LOG("GPUTIMEOUT recoverable serial=%llu code=%ld where=%s streak=%d icb_epoch=%u - reclaiming caches and resuming submissions",
+                       (unsigned long long)serial, code, where ? where : "?", streak, ep);
             ng_log_mem_snapshot("GPUTIMEOUT");
             atomic_store(&g_forceMemReclaim, 1);
             ng_memory_governor_tick();
@@ -3525,11 +4024,12 @@ static void ng_submit_batch(NGDevice *dev, NGCommand *__unsafe_unretained *cmds,
     uint64_t _st0 = ng_now_ns();
     ng_locks_init();
     (void)outErr;
+    ng_compact_process(dev);
     ng_memory_governor_tick();
     [g_ngSubmitLock lock];
     if (atomic_load(&g_gpuFault)) {
         static _Atomic int skipLogs; if (atomic_fetch_add(&skipLogs, 1) < 8) NG_LOG("GPUFAULT dropping submit batch count=%lu fences=%lu sems=%lu (fault latched)", (unsigned long)n, (unsigned long)fences.count, (unsigned long)sems.count);
-        for (NSUInteger i = 0; i < n; i++) { NGCommand *c = cmds[i]; if (c) { [c endActiveEncoders]; c.recording = NO; } }
+        for (NSUInteger i = 0; i < n; i++) { NGCommand *c = cmds[i]; if (c) { ng_compact_cancel_cmd_jobs(c); [c endActiveEncoders]; c.recording = NO; } }
         pthread_mutex_lock(&g_heavyCmdLock);
         for (NSUInteger i = 0; i < n; i++) if (cmds[i]) cmds[i]->lockedBusy = NO;
         pthread_mutex_unlock(&g_heavyCmdLock);
@@ -3560,6 +4060,21 @@ static void ng_submit_batch(NGDevice *dev, NGCommand *__unsafe_unretained *cmds,
     batch.fences = fences ?: @[];
     batch.sems = sems ?: @[];
     batch.semVals = (semCount && semVals) ? [NSData dataWithBytes:semVals length:semCount * sizeof(uint64_t)] : [NSData data];
+    NSMutableArray *bcompact = nil;
+    for (NSUInteger i = 0; i < n; i++) {
+        NGCommand *c = cmds[i]; if (!c) continue;
+        if (c.compactQueryJobs.count || c.compactCopyJobs.count) {
+            if (!bcompact) bcompact = [NSMutableArray new];
+            if (c.compactQueryJobs.count) [bcompact addObjectsFromArray:c.compactQueryJobs];
+            if (c.compactCopyJobs.count) [bcompact addObjectsFromArray:c.compactCopyJobs];
+            c.compactQueryJobs = nil; c.compactCopyJobs = nil;
+        }
+    }
+    batch.compactJobs = bcompact;
+    if (bcompact.count) {
+        static _Atomic int bclog;
+        if (atomic_fetch_add(&bclog, 1) < 8) NG_LOG("ASCOMPACT batch collect serial=%llu jobs=%lu n=%lu", (unsigned long long)batch.serial, (unsigned long)bcompact.count, (unsigned long)n);
+    }
     batch.done = NO;
     pthread_mutex_lock(&g_heavyCmdLock);
     for (NSUInteger i = 0; i < n; i++) if (cmds[i]) cmds[i]->inFlight++;
@@ -3571,6 +4086,7 @@ static void ng_submit_batch(NGDevice *dev, NGCommand *__unsafe_unretained *cmds,
     __unsafe_unretained NGDevice *udev = dev;
     [opt addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
         NSError *err = fb.error;
+        if (batch.compactJobs.count) ng_compact_batch_finished(batch.compactJobs, err != nil);
         if (!err) atomic_store_explicit(&g_gpuTimeoutStreak, 0, memory_order_relaxed);
         double gs = fb.GPUStartTime, ge = fb.GPUEndTime;
         if (ge > gs) atomic_fetch_add(&g_gpu_busy_ns, (uint64_t)((ge - gs) * 1e9));
@@ -3616,6 +4132,7 @@ static void ng_submit_batch(NGDevice *dev, NGCommand *__unsafe_unretained *cmds,
         free(arr);
         NG_LOG("QUEUEERR commit raised serial=%llu: %s", (unsigned long long)batch.serial, ex.reason.UTF8String ?: "exception");
         NSError *synth = [NSError errorWithDomain:@"MTL4CommandQueueErrorDomain" code:3 userInfo:@{NSLocalizedDescriptionKey: ex.reason ?: @"commit exception"}];
+        if (batch.compactJobs.count) ng_compact_batch_finished(batch.compactJobs, YES);
         ng_latch_gpu_fault(dev, synth, batch.serial, "commit");
         pthread_mutex_lock(&g_heavyCmdLock);
         for (NGCommand *c in batch.cmds) { if (c->inFlight > 0) c->inFlight--; c->lockedBusy = NO; c->lastDoneSerial = 0; }
@@ -4686,14 +5203,18 @@ static int ng_exec_part1(int op, CPU *c) {
                     (unsigned long long)atomic_load(&g_dbg_img_heap_binds), (unsigned long long)atomic_load(&g_dbg_img_heap_fallbacks));
                 MT8RTStats rst; memset(&rst, 0, sizeof rst);
                 if (g_ng_dev.rtCtx) mt8_rt_context_stats(g_ng_dev.rtCtx, &rst);
-                NG_LOG("DIAGMEM mtl_mb=%.0f maxws_mb=%.0f accel_live=%llu accel_mb=%.1f retired=%llu accel_map=%lu pending_add=%lu pending_rem=%lu aux_ret=%lu blas=%llu tlas=%llu builds=%llu ng_img_live_mb=%.1f ng_buf_live_mb=%.1f tlas_aux_live_mb=%.1f blas_cached=%llu blas_built=%llu recycle_n=%llu recycle_mb=%.1f recycles_used=%llu",
+                NG_LOG("DIAGMEM mtl_mb=%.0f maxws_mb=%.0f accel_live=%llu accel_mb=%.1f retired=%llu accel_map=%lu pending_add=%lu pending_rem=%lu aux_ret=%lu blas=%llu tlas=%llu builds=%llu ng_img_live_mb=%.1f ng_buf_live_mb=%.1f tlas_aux_live_mb=%.1f blas_cached=%llu blas_built=%llu recycle_n=%llu recycle_mb=%.1f recycles_used=%llu ascomp_swaps=%llu ascomp_saved_mb=%.1f ascomp_q=%llu ascomp_alloc=%llu ascomp_copy=%llu ascomp_cancel=%llu ascomp_activeq=%llu",
                     (double)g_mtl_device.currentAllocatedSize / 1e6, (double)g_mtl_device.recommendedMaxWorkingSetSize / 1e6,
                     (unsigned long long)rst.live_accels, (double)rst.live_accel_bytes / 1e6, (unsigned long long)rst.retired_pending,
                     (unsigned long)(g_ngAccelByToken ? g_ngAccelByToken.count : 0), (unsigned long)g_ng_dev.pendingResidentAdd.count, (unsigned long)(g_ng_dev.pendingResidentRemove.count + g_ng_dev.deferredResidentRemove.count),
                     (unsigned long)(g_ngRtAuxRetire ? g_ngRtAuxRetire.count : 0), (unsigned long long)rst.live_blas, (unsigned long long)rst.live_tlas, (unsigned long long)rst.builds_encoded,
                     (double)(atomic_load(&g_dbg_live_img_bytes) + atomic_load(&g_dbg_live_img_heap_bytes)) / 1e6, (double)atomic_load(&g_dbg_live_mtl_buf_bytes) / 1e6,
                     (double)atomic_load(&g_dbg_live_tlas_aux_bytes) / 1e6, (unsigned long long)atomic_load(&g_blas_cache_hits), (unsigned long long)atomic_load(&g_blas_builds_fresh),
-                    (unsigned long long)rst.accel_recycle_count, (double)rst.accel_recycle_bytes / 1e6, (unsigned long long)rst.accel_recycled_uses);
+                    (unsigned long long)rst.accel_recycle_count, (double)rst.accel_recycle_bytes / 1e6, (unsigned long long)rst.accel_recycled_uses,
+                    (unsigned long long)atomic_load(&g_compactSwaps), (double)atomic_load(&g_compactSavedBytes) / 1e6,
+                    (unsigned long long)atomic_load(&g_compactQueries), (unsigned long long)atomic_load(&g_compactAllocs),
+                    (unsigned long long)atomic_load(&g_compactCopies), (unsigned long long)atomic_load(&g_compactCancels),
+                    (unsigned long long)atomic_load(&g_compactActiveQueries));
                 NG_LOG("BLASCACHE hits=%llu misses=%llu dynamic=%llu fresh=%llu written=%llu unreadable=%llu toolarge=%llu", (unsigned long long)atomic_load(&g_blas_cache_hits), (unsigned long long)atomic_load(&g_blas_cache_misses), (unsigned long long)atomic_load(&g_blas_cache_dynamic), (unsigned long long)atomic_load(&g_blas_builds_fresh), (unsigned long long)atomic_load(&g_blas_hash_written), (unsigned long long)atomic_load(&g_blas_hash_unreadable), (unsigned long long)atomic_load(&g_blas_hash_toolarge));
                 NG_LOG("CMDSTAT live=%llu created=%llu freed=%llu heavy=%d gpu_write_ranges=%u persist_new=%llu persist_mb=%llu transient_new=%llu", (unsigned long long)atomic_load(&g_dbg_cmd_live), (unsigned long long)atomic_load(&g_dbg_cmd_created), (unsigned long long)atomic_load(&g_dbg_cmd_freed), (int)atomic_load(&g_heavyCmdCount), g_gpuWriteCount, (unsigned long long)atomic_load(&g_wr_persist_new), (unsigned long long)atomic_load(&g_wr_persist_mb), (unsigned long long)atomic_load(&g_wr_transient_new));
             }
@@ -5192,6 +5713,7 @@ static int ng_exec_part2(int op, CPU *c) {
             [cmd.cb beginCommandBufferWithAllocator:cmd.allocator];
             [cmd.cb useResidencySet:cmd.device.residency];
             [cmd resetRecord];
+            ng_compact_inject(cmd);
             cmd->lastBegunSerial = atomic_load_explicit(&g_submitIssuedSerial, memory_order_relaxed) + 1ull;
             if (g_gpu_prof) ng_prof_begin(cmd);
         }
@@ -6066,6 +6588,7 @@ static void ng_rt_record_build(NGCommand *cmd, const VkAccelerationStructureBuil
     NGAccel *dst = NG_OBJ(NGAccel, (uint64_t)(uintptr_t)bi->dstAccelerationStructure);
     if (!dst) { NG_LOG("FATAL vkCmdBuildAccelerationStructuresKHR missing destination"); abort(); }
     VkAccelerationStructureTypeKHR type = bi->type == VK_ACCELERATION_STRUCTURE_TYPE_GENERIC_KHR ? dst.type : bi->type;
+    dst.type = type;
     { static _Atomic int rblog; if (atomic_fetch_add(&rblog, 1) < 12) NG_LOG("RTBUILD type=%d mode=%d flags=0x%x existed=%d geom=%u prims=%u dstSize=%llu src=%d", (int)type, (int)bi->mode, bi->flags, dst.native != NULL, bi->geometryCount, (ranges && bi->geometryCount) ? ranges[0].primitiveCount : 0u, (unsigned long long)dst.size, bi->srcAccelerationStructure != 0); }
     if (type == VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR) atomic_fetch_add(&g_rt_b_blas, 1); else if (type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR) atomic_fetch_add(&g_rt_b_tlas, 1);
     if (dst.native) atomic_fetch_add(&g_rt_b_existed, 1);
@@ -6207,6 +6730,7 @@ static void ng_rt_record_build(NGCommand *cmd, const VkAccelerationStructureBuil
         dst.blasCacheValid = blasCacheable;
         g_blas_builds_fresh++;
         cmd->asBlasDirty = YES;
+        ng_compact_on_blas_built(cmd, dst, na, enc);
     }
     [cmd invalidateComputeTableCaches];
 }

@@ -74,6 +74,27 @@ original 16-bit left/right requests and timestamps are preserved and logged with
 `win64/tools/controller_diagnostics/build.sh` and packaged under `Contents/Helpers/` in generated apps; its CLI
 supports `--list [--json]`, `--pulse` and `--selftest`.
 
+## Automatic acceleration-structure compaction and pressure governor (1.0.2 Hotfix)
+
+The 1.0.2 Hotfix addresses the remaining failure mode seen in the round-8 replay: live acceleration structures grew to ~9.5 GB and ICB storage
+to ~1.75 GB as the game streamed into heavier scenes, pushing total Metal allocation past the 19.07 GB working set;
+the command queue then timed out on every consecutive commit and the 8-failure recovery cap latched `GPUFAULT`.
+The renderer now prevents that overcommit without lowering rendering quality:
+
+- **Cold-BLAS compaction:** every newly built BLAS receives one GPU compacted-size query. When that frame's feedback
+  completes, the renderer allocates a smaller destination and encodes `copyAndCompactAccelerationStructure` in a
+  later command buffer, then swaps the native acceleration structure behind the engine's stable token/resource-ID
+  mapping once the copy completes. One/two-time static BLAS are shrunk by roughly their hardware compaction ratio
+  (~GBs of headroom in heavy scenes); rapidly rebuilt dynamic BLAS are skipped. In-flight compaction destinations are
+  bounded by `MT8_AS_COMPACT_MB` (default 128 MB) so peak memory never spikes. `MT8_AS_COMPACT=0` disables compaction
+  for diagnostics; `ASCOMPACT` logs and `ascomp_swaps`/`ascomp_saved_mb` in `DIAGMEM`/`MEMSNAP` report progress.
+- **Pressure governor:** in addition to the critical level (working-set/available-memory/swap thresholds with
+  hysteresis), an emergency level at >=85% of the recommended working set (or low available memory/heavy swap)
+  enforces a tighter idle command-cache limit (8) and forces an ICB epoch re-pack on entry. Every recoverable queue
+  timeout also advances the ICB epoch so idle caches are dropped while submissions resume.
+- **ICB storage:** chunks still round to 1024-command steps with live MB reporting; pressure trims no longer spam
+  logs outside pressure events.
+
 ## Runtime selection and rollback
 
 Native Metal 4 is the default in this Mac Tech 8 version, not an optional mode:

@@ -1510,6 +1510,75 @@ int mt8_rt_accel_retire_raw(MT8RTAccel accel_handle) {
     return MT8_RT_OK;
 }
 
+int mt8_rt_accel_create_compact_raw(MT8RTAccel src_handle, uint64_t compacted_size, MT8RTAccel *out,
+                                    char *err, size_t err_cap) {
+    if (!out) return rt_fail(err, err_cap, MT8_RT_ERR_INVALID, "mt8_rt_accel_create_compact_raw: out is NULL");
+    *out = NULL;
+    MT8RTAccelObj *src = (__bridge MT8RTAccelObj *)src_handle;
+    if (!src || src.destroyed || !src.metal || !src.raw || src.kind != MT8RT_KIND_ACCEL)
+        return rt_fail(err, err_cap, MT8_RT_ERR_STATE, "mt8_rt_accel_create_compact_raw: invalid raw source accel");
+    MT8RTContextObj *ctx = src.ctx;
+    if (!ctx) return rt_fail(err, err_cap, MT8_RT_ERR_STATE, "mt8_rt_accel_create_compact_raw: source has no context");
+    if (compacted_size == 0 || compacted_size > src.allocatedSize)
+        return rt_fail(err, err_cap, MT8_RT_ERR_INVALID, "mt8_rt_accel_create_compact_raw: invalid compacted size %llu (source %llu)",
+                       (unsigned long long)compacted_size, (unsigned long long)src.allocatedSize);
+    @autoreleasepool {
+        id<MTLAccelerationStructure> as = nil;
+        @try {
+            as = [ctx.device newAccelerationStructureWithSize:(NSUInteger)compacted_size];
+        } @catch (NSException *ex) {
+            return rt_fail(err, err_cap, MT8_RT_ERR_METAL, "newAccelerationStructureWithSize compact raised: %s", rt_ns(ex.reason, "exception"));
+        }
+        if (!as) return rt_fail(err, err_cap, MT8_RT_ERR_METAL,
+                                "Metal could not allocate compacted acceleration structure (%llu bytes)",
+                                (unsigned long long)compacted_size);
+        MT8RTAccelObj *a = [MT8RTAccelObj new];
+        a.metal = as;
+        a.accelKind = src.accelKind;
+        a.allocatedSize = (uint64_t)as.size ? (uint64_t)as.size : compacted_size;
+        a.asSize = a.allocatedSize;
+        a.buildScratch = src.buildScratch;
+        a.refitScratch = src.refitScratch;
+        a.storedDescriptor = nil;
+        a.label = src.label ?: @"";
+        a.raw = YES;
+        @synchronized (gRTLock) {
+            if (ctx.nextGeneration == 0) ctx.nextGeneration = 1;
+            a.ctx = ctx; a.kind = MT8RT_KIND_ACCEL; a.generation = ctx.nextGeneration++; a.destroyed = NO;
+            MT8RTStats *st = &ctx->_stats;
+            st->next_generation = ctx.nextGeneration;
+            st->live_total++; st->live_accels++;
+            if (a.accelKind == MT8_RT_ACCEL_KIND_BLAS) st->live_blas++;
+            else if (a.accelKind == MT8_RT_ACCEL_KIND_TLAS) st->live_tlas++;
+            st->live_accel_bytes += a.allocatedSize;
+        }
+        rt_residency_add(ctx, (id<MTLAllocation>)as);
+        *out = (__bridge_retained void *)a;
+        return MT8_RT_OK;
+    }
+}
+
+void mt8_rt_accel_destroy_raw(MT8RTAccel accel_handle) {
+    if (!accel_handle) return;
+    MT8RTAccelObj *a = (__bridge_transfer MT8RTAccelObj *)accel_handle;
+    if (!a || !a.raw || a.destroyed) return;
+    MT8RTContextObj *ctx = a.ctx;
+    id<MTLAccelerationStructure> metal = a.metal;
+    a.destroyed = YES; a.generation = 0; a.metal = nil;
+    if (ctx) {
+        if (metal) rt_residency_remove(ctx, (id<MTLAllocation>)metal);
+        @synchronized (gRTLock) {
+            MT8RTStats *st = &ctx->_stats;
+            if (st->live_total) st->live_total--;
+            if (st->live_accels) st->live_accels--;
+            if (a.accelKind == MT8_RT_ACCEL_KIND_BLAS) { if (st->live_blas) st->live_blas--; }
+            else if (a.accelKind == MT8_RT_ACCEL_KIND_TLAS) { if (st->live_tlas) st->live_tlas--; }
+            if (st->live_accel_bytes >= a.allocatedSize) st->live_accel_bytes -= a.allocatedSize;
+            else st->live_accel_bytes = 0;
+        }
+    }
+}
+
 int mt8_rt_build_raw(void *mtl4_compute_encoder, MT8RTAccel accel_handle, uint64_t scratch_address,
                      uint64_t scratch_length, char *err, size_t err_cap) {
     if (!mtl4_compute_encoder) return rt_fail(err, err_cap, MT8_RT_ERR_INVALID, "mt8_rt_build_raw: encoder is NULL");
