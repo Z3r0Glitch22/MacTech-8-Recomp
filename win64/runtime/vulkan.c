@@ -10,12 +10,16 @@
 //   - vkCreateWin32SurfaceKHR: HWND -> CAMetalLayer (from the window system) -> vkCreateMetalSurfaceEXT
 //   - vkGet{Instance,Device}ProcAddr: return guest-callable thunks, NULL where the host lacks the command
 //   - debug report/utils callbacks: accepted but never called (their callbacks are guest code)
+//   - MT8_NATIVE_GUEST=1 / MT8_RENDERER_MODE=native: calls go to the independent native Metal 4 guest driver
+//     (runtime/native/renderer/MT8NativeGuest.m) instead of the host loader; off by default
 #define VK_NO_PROTOTYPES
 #define VK_USE_PLATFORM_METAL_EXT
 #include "rt.h"
 #include "host/process.h"
 #include "host/time.h"
 #include "game.h"
+#include "native/renderer/MT8NativeGuest.h"
+#include "native/renderer/MT8NativeGuestFFX.h"
 #include <vulkan/vulkan.h>
 #include <dlfcn.h>
 #include <pthread.h>
@@ -190,6 +194,10 @@ static PFN_vkCreateInstance p_vkCreateInstance;
 
 // The game asks for VK_KHR_win32_surface; we offer it in place of VK_EXT_metal_surface.
 void I_vulkan_1_dll_vkEnumerateInstanceExtensionProperties(CPU *c) {
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkEnumerateInstanceExtensionProperties", c);
+        return;
+    }
     VK_LOAD(vkEnumerateInstanceExtensionProperties, RET((uint32_t)VK_ERROR_INITIALIZATION_FAILED));
     VkExtensionProperties *properties = PTR(A2);
     VkResult result = p_vkEnumerateInstanceExtensionProperties(PTR(A0), PTR(A1), properties);
@@ -233,6 +241,10 @@ static void vk_relink(Unlinked *saved, int count) {
 }
 
 void I_vulkan_1_dll_vkCreateInstance(CPU *c) {
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkCreateInstance", c);
+        return;
+    }
     VK_LOAD(vkCreateInstance, RET((uint32_t)VK_ERROR_INITIALIZATION_FAILED));
     VK_LOAD(vkEnumerateInstanceExtensionProperties, RET((uint32_t)VK_ERROR_INITIALIZATION_FAILED));
     PFN_vkEnumerateInstanceLayerProperties enum_layers =
@@ -330,12 +342,20 @@ static void fake_features(VkPhysicalDeviceFeatures *features) {
 }
 static PFN_vkGetPhysicalDeviceFeatures p_vkGetPhysicalDeviceFeatures;
 void I_vulkan_1_dll_vkGetPhysicalDeviceFeatures(CPU *c) {
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkGetPhysicalDeviceFeatures", c);
+        return;
+    }
     VK_LOAD(vkGetPhysicalDeviceFeatures, );
     p_vkGetPhysicalDeviceFeatures((VkPhysicalDevice)PTR(A0), PTR(A1));
     fake_features(PTR(A1));
 }
 static PFN_vkGetPhysicalDeviceFeatures2 p_vkGetPhysicalDeviceFeatures2;
 void I_vulkan_1_dll_vkGetPhysicalDeviceFeatures2(CPU *c) {
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkGetPhysicalDeviceFeatures2", c);
+        return;
+    }
     VK_LOAD(vkGetPhysicalDeviceFeatures2, );
     VkPhysicalDeviceFeatures2 *features2 = PTR(A1);
     p_vkGetPhysicalDeviceFeatures2((VkPhysicalDevice)PTR(A0), features2);
@@ -343,6 +363,10 @@ void I_vulkan_1_dll_vkGetPhysicalDeviceFeatures2(CPU *c) {
         fake_features(&features2->features);
 }
 void I_vulkan_1_dll_vkGetPhysicalDeviceFeatures2KHR(CPU *c) {
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkGetPhysicalDeviceFeatures2KHR", c);
+        return;
+    }
     I_vulkan_1_dll_vkGetPhysicalDeviceFeatures2(c);
 }
 
@@ -351,6 +375,10 @@ void I_vulkan_1_dll_vkGetPhysicalDeviceFeatures2KHR(CPU *c) {
 // shaders use none. The vertex stage is reported too (RT_VK_NO_FAKE=1: as the driver has it).
 static PFN_vkGetPhysicalDeviceProperties2 p_vkGetPhysicalDeviceProperties2;
 void I_vulkan_1_dll_vkGetPhysicalDeviceProperties2(CPU *c) {
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkGetPhysicalDeviceProperties2", c);
+        return;
+    }
     VK_LOAD(vkGetPhysicalDeviceProperties2, );
     VkPhysicalDeviceProperties2 *properties = PTR(A1);
     p_vkGetPhysicalDeviceProperties2((VkPhysicalDevice)PTR(A0), properties);
@@ -376,6 +404,10 @@ void I_vulkan_1_dll_vkGetPhysicalDeviceProperties2(CPU *c) {
     }
 }
 void I_vulkan_1_dll_vkGetPhysicalDeviceProperties2KHR(CPU *c) {
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkGetPhysicalDeviceProperties2KHR", c);
+        return;
+    }
     I_vulkan_1_dll_vkGetPhysicalDeviceProperties2(c);
 }
 
@@ -384,6 +416,10 @@ static VkPhysicalDevice host_physical_device;
 static VkDevice host_device;
 static PFN_vkCreateDevice p_vkCreateDevice;
 void I_vulkan_1_dll_vkCreateDevice(CPU *c) {
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkCreateDevice", c);
+        return;
+    }
     VK_LOAD(vkCreateDevice, RET((uint32_t)VK_ERROR_INITIALIZATION_FAILED));
     VK_LOAD(vkEnumerateDeviceExtensionProperties, RET((uint32_t)VK_ERROR_INITIALIZATION_FAILED));
     VK_LOAD(vkGetPhysicalDeviceFeatures, RET((uint32_t)VK_ERROR_INITIALIZATION_FAILED));
@@ -562,6 +598,10 @@ static uint32_t mt_bits(uint32_t host_bits) {
     return guest_bits;
 }
 void I_vulkan_1_dll_vkGetPhysicalDeviceMemoryProperties(CPU *c) {
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkGetPhysicalDeviceMemoryProperties", c);
+        return;
+    }
     VK_LOAD(vkGetPhysicalDeviceMemoryProperties, );
     mt_build((VkPhysicalDevice)PTR(A0));
     if (mt_ready)
@@ -583,14 +623,26 @@ static void mt_props2(CPU *c, const char *name) {
         properties->memoryProperties = mt_view;
 }
 void I_vulkan_1_dll_vkGetPhysicalDeviceMemoryProperties2(CPU *c) {
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkGetPhysicalDeviceMemoryProperties2", c);
+        return;
+    }
     mt_props2(c, "vkGetPhysicalDeviceMemoryProperties2");
 }
 void I_vulkan_1_dll_vkGetPhysicalDeviceMemoryProperties2KHR(CPU *c) {
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkGetPhysicalDeviceMemoryProperties2KHR", c);
+        return;
+    }
     mt_props2(c, "vkGetPhysicalDeviceMemoryProperties2KHR");
 }
 // vkAllocateMemory(device, VkMemoryAllocateInfo*, alloc, VkDeviceMemory*): the game's type becomes the driver's
 static PFN_vkAllocateMemory p_vkAllocateMemory;
 void I_vulkan_1_dll_vkAllocateMemory(CPU *c) {
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkAllocateMemory", c);
+        return;
+    }
     VK_LOAD(vkAllocateMemory, RET((uint32_t)VK_ERROR_INITIALIZATION_FAILED));
     VkMemoryAllocateInfo allocate_info = *(const VkMemoryAllocateInfo *)PTR(A1);
     if (!mt_ready)
@@ -603,14 +655,19 @@ void I_vulkan_1_dll_vkAllocateMemory(CPU *c) {
     RET((uint32_t)result);
 }
 // The memory requirements of buffers and images: memoryTypeBits names the driver's types, the game's include aliases
-#define MT_REQ(name, type, field)                                                                                      \
+#define MT_REQ_NATIVE(name, native_name, type, field)                                                                  \
     static PFN_##name p_##name;                                                                                        \
     void I_vulkan_1_dll_##name(CPU *c) {                                                                               \
+        if (mt8_native_guest_mode()) {                                                                                 \
+            mt8_native_guest_invoke(native_name, c);                                                                   \
+            return;                                                                                                    \
+        }                                                                                                              \
         VK_LOAD(name, );                                                                                               \
         type *requirements = PTR(A2);                                                                                  \
         p_##name((VkDevice)PTR(A0), PTR(A1), requirements);                                                            \
         requirements->field = mt_bits(requirements->field);                                                            \
     }
+#define MT_REQ(name, type, field) MT_REQ_NATIVE(name, #name, type, field)
 MT_REQ(vkGetBufferMemoryRequirements, VkMemoryRequirements, memoryTypeBits)
 MT_REQ(vkGetImageMemoryRequirements, VkMemoryRequirements, memoryTypeBits)
 MT_REQ(vkGetBufferMemoryRequirements2, VkMemoryRequirements2, memoryRequirements.memoryTypeBits)
@@ -619,8 +676,8 @@ MT_REQ(vkGetBufferMemoryRequirements2KHR, VkMemoryRequirements2, memoryRequireme
 MT_REQ(vkGetImageMemoryRequirements2KHR, VkMemoryRequirements2, memoryRequirements.memoryTypeBits)
 MT_REQ(vkGetDeviceBufferMemoryRequirements, VkMemoryRequirements2, memoryRequirements.memoryTypeBits)
 MT_REQ(vkGetDeviceImageMemoryRequirements, VkMemoryRequirements2, memoryRequirements.memoryTypeBits)
-MT_REQ(vkGetDeviceBufferMemoryRequirementsKHR, VkMemoryRequirements2, memoryRequirements.memoryTypeBits)
-MT_REQ(vkGetDeviceImageMemoryRequirementsKHR, VkMemoryRequirements2, memoryRequirements.memoryTypeBits)
+MT_REQ_NATIVE(vkGetDeviceBufferMemoryRequirementsKHR, "vkGetDeviceBufferMemoryRequirements", VkMemoryRequirements2, memoryRequirements.memoryTypeBits)
+MT_REQ_NATIVE(vkGetDeviceImageMemoryRequirementsKHR, "vkGetDeviceImageMemoryRequirements", VkMemoryRequirements2, memoryRequirements.memoryTypeBits)
 
 // ---------------- win32 surface -> Metal surface ----------------
 uint64_t rt_last_surface_hwnd;
@@ -634,6 +691,10 @@ static PFN_vkCreateMetalSurfaceEXT p_vkCreateMetalSurfaceEXT;
 // VkWin32SurfaceCreateInfoKHR: sType +0, pNext +8, flags +16, hinstance +24, hwnd +32
 #define WIN32_SURFACE_HWND 32
 void I_vulkan_1_dll_vkCreateWin32SurfaceKHR(CPU *c) {
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkCreateWin32SurfaceKHR", c);
+        return;
+    }
     VK_LOAD(vkCreateMetalSurfaceEXT, RET((uint32_t)VK_ERROR_EXTENSION_NOT_PRESENT));
     uint64_t hwnd = rd64(A1 + WIN32_SURFACE_HWND);
     rt_last_surface_hwnd = hwnd;
@@ -686,6 +747,10 @@ static uint64_t guest_proc(const char *name, int host_ok) {
 }
 // vkGetInstanceProcAddr(instance, name)
 void I_vulkan_1_dll_vkGetInstanceProcAddr(CPU *c) {
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkGetInstanceProcAddr", c);
+        return;
+    }
     const char *name = PTR(A1);
     if (!name) {
         RET(0);
@@ -700,6 +765,10 @@ void I_vulkan_1_dll_vkGetInstanceProcAddr(CPU *c) {
 // vkGetDeviceProcAddr(device, name): device-level availability comes from the host's vkGetDeviceProcAddr
 static PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr;
 void I_vulkan_1_dll_vkGetDeviceProcAddr(CPU *c) {
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkGetDeviceProcAddr", c);
+        return;
+    }
     const char *name = PTR(A1);
     if (!name) {
         RET(0);
@@ -824,6 +893,10 @@ static struct {
 } snapshot_pipelines[4096];
 static int snapshot_pipeline_count;
 void rt_vk_snapshot_request(void) {
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_snapshot_request();
+        return;
+    }
     if (dump_enabled() && snap_state == 0)
         snap_state = 1;
 }
@@ -869,6 +942,8 @@ static int skip_count;
 static int skip_index = -1;
 static _Atomic uint64_t skip_pipe;
 void rt_vk_skip_next(void) {
+    if (mt8_native_guest_mode())
+        return;   // the native guest renders every submitted frame; there is no submission skip hook
     if (!dump_enabled())
         return;
     if (skip_state == 0) {
@@ -953,6 +1028,10 @@ static int dump_draw_for_bind_point(uint64_t command_buffer, uint64_t count, uin
 uint32_t *spv_fix_atomic_resets(const uint32_t *code, size_t words, size_t *out_words, int *nfixed);
 static PFN_vkCreateShaderModule p_vkCreateShaderModule;
 void I_vulkan_1_dll_vkCreateShaderModule(CPU *c) {
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkCreateShaderModule", c);
+        return;
+    }
     VK_LOAD(vkCreateShaderModule, RET((uint32_t)VK_ERROR_INITIALIZATION_FAILED));
     const VkShaderModuleCreateInfo *create_info = PTR(A1);
     // RT_VK_REPLACE=dir: a shader whose SPIR-V hashes (FNV-1a 64) to H is replaced by dir/H.spv if that exists
@@ -1031,6 +1110,10 @@ void I_vulkan_1_dll_vkCreateShaderModule(CPU *c) {
 // vkCreateGraphicsPipelines(device, cache, count, infos, alloc, pipelines)
 static PFN_vkCreateGraphicsPipelines p_vkCreateGraphicsPipelines;
 void I_vulkan_1_dll_vkCreateGraphicsPipelines(CPU *c) {
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkCreateGraphicsPipelines", c);
+        return;
+    }
     VK_LOAD(vkCreateGraphicsPipelines, RET((uint32_t)VK_ERROR_INITIALIZATION_FAILED));
     uint32_t count = (uint32_t)A2;
     const VkGraphicsPipelineCreateInfo *create_infos = PTR(A3);
@@ -1096,6 +1179,10 @@ void I_vulkan_1_dll_vkCreateGraphicsPipelines(CPU *c) {
 }
 static PFN_vkCmdBindPipeline p_vkCmdBindPipeline;
 void I_vulkan_1_dll_vkCmdBindPipeline(CPU *c) {
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkCmdBindPipeline", c);
+        return;
+    }
     VK_LOAD(vkCmdBindPipeline, ;);
     if (dump_on > 0 && (uint32_t)A1 <= VK_PIPELINE_BIND_POINT_COMPUTE) {
         pthread_mutex_lock(&dump_lock);
@@ -1106,6 +1193,10 @@ void I_vulkan_1_dll_vkCmdBindPipeline(CPU *c) {
 }
 static PFN_vkCmdDrawIndexed p_vkCmdDrawIndexed;
 void I_vulkan_1_dll_vkCmdDrawIndexed(CPU *c) {
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkCmdDrawIndexed", c);
+        return;
+    }
     VK_LOAD(vkCmdDrawIndexed, ;);
     if (dump_on > 0 && dump_draw(A0, (uint32_t)A1, (uint32_t)A2))
         return;
@@ -1136,6 +1227,10 @@ static void snap_indirect(uint64_t command_buffer, uint64_t buffer, uint64_t off
 // work (topology 100 in the dump files; count = x groups, instances = y*z groups, 0xffffffff when indirect).
 static PFN_vkCmdDrawIndexedIndirect p_vkCmdDrawIndexedIndirect;
 void I_vulkan_1_dll_vkCmdDrawIndexedIndirect(CPU *c) {   // (cmd, buffer, offset, drawCount, stride)
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkCmdDrawIndexedIndirect", c);
+        return;
+    }
     VK_LOAD(vkCmdDrawIndexedIndirect, ;);
     if (dump_on > 0) {
         snap_indirect(A0, A1, A2, (uint32_t)A3, (uint32_t)AN(4));
@@ -1147,6 +1242,10 @@ void I_vulkan_1_dll_vkCmdDrawIndexedIndirect(CPU *c) {   // (cmd, buffer, offset
 }
 static PFN_vkCmdDrawIndirect p_vkCmdDrawIndirect;
 void I_vulkan_1_dll_vkCmdDrawIndirect(CPU *c) {
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkCmdDrawIndirect", c);
+        return;
+    }
     VK_LOAD(vkCmdDrawIndirect, ;);
     if (dump_on > 0 && dump_draw(A0, 0xffffffffu, (uint32_t)A3))
         return;
@@ -1154,6 +1253,10 @@ void I_vulkan_1_dll_vkCmdDrawIndirect(CPU *c) {
 }
 static PFN_vkCmdDispatch p_vkCmdDispatch;
 void I_vulkan_1_dll_vkCmdDispatch(CPU *c) {   // (cmd, x, y, z)
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkCmdDispatch", c);
+        return;
+    }
     VK_LOAD(vkCmdDispatch, ;);
     if (dump_on > 0 && dump_draw_for_bind_point(A0, (uint32_t)A1, (uint64_t)(uint32_t)A2 * (uint32_t)A3, 1))
         return;
@@ -1161,6 +1264,10 @@ void I_vulkan_1_dll_vkCmdDispatch(CPU *c) {   // (cmd, x, y, z)
 }
 static PFN_vkCmdDispatchIndirect p_vkCmdDispatchIndirect;
 void I_vulkan_1_dll_vkCmdDispatchIndirect(CPU *c) {
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkCmdDispatchIndirect", c);
+        return;
+    }
     VK_LOAD(vkCmdDispatchIndirect, ;);
     if (dump_on > 0 && dump_draw_for_bind_point(A0, 0xffffffffu, 0xffffffffu, 1))
         return;
@@ -1169,6 +1276,10 @@ void I_vulkan_1_dll_vkCmdDispatchIndirect(CPU *c) {
 // vkCreateComputePipelines(device, cache, count, infos, alloc, pipelines)
 static PFN_vkCreateComputePipelines p_vkCreateComputePipelines;
 void I_vulkan_1_dll_vkCreateComputePipelines(CPU *c) {
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkCreateComputePipelines", c);
+        return;
+    }
     VK_LOAD(vkCreateComputePipelines, RET((uint32_t)VK_ERROR_INITIALIZATION_FAILED));
     uint32_t count = (uint32_t)A2;
     const VkComputePipelineCreateInfo *create_infos = PTR(A3);
@@ -1196,6 +1307,10 @@ void I_vulkan_1_dll_vkCreateComputePipelines(CPU *c) {
 }
 static PFN_vkCmdDraw p_vkCmdDraw;
 void I_vulkan_1_dll_vkCmdDraw(CPU *c) {
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkCmdDraw", c);
+        return;
+    }
     VK_LOAD(vkCmdDraw, ;);
     if (dump_on > 0 && dump_draw(A0, (uint32_t)A1, (uint32_t)A2))
         return;
@@ -1205,6 +1320,10 @@ void I_vulkan_1_dll_vkCmdDraw(CPU *c) {
 // ---------------- images and samplers (RT_VK_FORMATS=1: each new format / sampler kind, once) ----------------
 static PFN_vkCreateImage p_vkCreateImage;
 void I_vulkan_1_dll_vkCreateImage(CPU *c) {
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkCreateImage", c);
+        return;
+    }
     VK_LOAD(vkCreateImage, RET((uint32_t)VK_ERROR_INITIALIZATION_FAILED));
     const VkImageCreateInfo *create_info = PTR(A1);
     VkResult result = p_vkCreateImage((VkDevice)PTR(A0), create_info, NULL, PTR(A3));
@@ -1231,6 +1350,10 @@ void I_vulkan_1_dll_vkCreateImage(CPU *c) {
 }
 static PFN_vkCreateImageView p_vkCreateImageView;
 void I_vulkan_1_dll_vkCreateImageView(CPU *c) {
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkCreateImageView", c);
+        return;
+    }
     VK_LOAD(vkCreateImageView, RET((uint32_t)VK_ERROR_INITIALIZATION_FAILED));
     const VkImageViewCreateInfo *create_info = PTR(A1);
     VkResult result = p_vkCreateImageView((VkDevice)PTR(A0), create_info, NULL, PTR(A3));
@@ -1257,6 +1380,10 @@ void I_vulkan_1_dll_vkCreateImageView(CPU *c) {
 }
 static PFN_vkCreateSampler p_vkCreateSampler;
 void I_vulkan_1_dll_vkCreateSampler(CPU *c) {
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkCreateSampler", c);
+        return;
+    }
     VK_LOAD(vkCreateSampler, RET((uint32_t)VK_ERROR_INITIALIZATION_FAILED));
     const VkSamplerCreateInfo *create_info = PTR(A1);
     VkResult result = p_vkCreateSampler((VkDevice)PTR(A0), create_info, NULL, PTR(A3));
@@ -1299,6 +1426,10 @@ static void keep_contents(VkAttachmentDescription *attachment) {
 
 static PFN_vkCreateRenderPass p_vkCreateRenderPass;
 void I_vulkan_1_dll_vkCreateRenderPass(CPU *c) {
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkCreateRenderPass", c);
+        return;
+    }
     VK_LOAD(vkCreateRenderPass, RET((uint32_t)VK_ERROR_EXTENSION_NOT_PRESENT));
     VkDevice device = (VkDevice)PTR(A0);
     const VkRenderPassCreateInfo *asked = PTR(A1);
@@ -1334,6 +1465,10 @@ static PFN_vkGetPhysicalDeviceSurfacePresentModesKHR p_vkGetPhysicalDeviceSurfac
 // vkGetPhysicalDeviceSurfacePresentModesKHR(gpu, surface, *count, *modes): adds FIFO_RELAXED ("adaptive
 // vsync") when the driver has FIFO, so the game's adaptive setting is selectable (see vkCreateSwapchainKHR)
 void I_vulkan_1_dll_vkGetPhysicalDeviceSurfacePresentModesKHR(CPU *c) {
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkGetPhysicalDeviceSurfacePresentModesKHR", c);
+        return;
+    }
     VK_LOAD(vkGetPhysicalDeviceSurfacePresentModesKHR, RET((uint32_t)VK_ERROR_EXTENSION_NOT_PRESENT));
     VkPresentModeKHR modes[16];
     uint32_t count = 16;
@@ -1373,6 +1508,10 @@ void I_vulkan_1_dll_vkGetPhysicalDeviceSurfacePresentModesKHR(CPU *c) {
 // recreated its surface and swapchain on every frame when it saw it.
 static PFN_vkAcquireNextImageKHR p_vkAcquireNextImageKHR;
 void I_vulkan_1_dll_vkAcquireNextImageKHR(CPU *c) {
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkAcquireNextImageKHR", c);
+        return;
+    }
     VK_LOAD(vkAcquireNextImageKHR, RET((uint32_t)VK_ERROR_EXTENSION_NOT_PRESENT));
     VkResult result = p_vkAcquireNextImageKHR((VkDevice)PTR(A0), (VkSwapchainKHR)PTR(A1), (uint64_t)A2,
                                               (VkSemaphore)PTR(A3), (VkFence)PTR(AN(4)), PTR(AN(5)));
@@ -1383,6 +1522,10 @@ static VkFormat swapchain_format;
 static PFN_vkCreateSwapchainKHR p_vkCreateSwapchainKHR;
 // vkCreateSwapchainKHR(device, VkSwapchainCreateInfoKHR*, alloc, VkSwapchainKHR*)
 void I_vulkan_1_dll_vkCreateSwapchainKHR(CPU *c) {
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkCreateSwapchainKHR", c);
+        return;
+    }
     VK_LOAD(vkCreateSwapchainKHR, RET((uint32_t)VK_ERROR_INITIALIZATION_FAILED));
     VkSwapchainCreateInfoKHR create_info = *(const VkSwapchainCreateInfoKHR *)PTR(A1);
     create_info.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;   // lets RT_SCREENSHOT copy frames out
@@ -1426,6 +1569,11 @@ void I_vulkan_1_dll_vkCreateSwapchainKHR(CPU *c) {
 static char shot_path[1024];   // a requested screenshot (rt_request_screenshot): taken at the next present
 static _Atomic int shot_pending;
 void rt_request_screenshot(const char *path) {
+    if (mt8_native_guest_mode()) {
+        if (!mt8_native_guest_request_screenshot(path))
+            rt_log("[vulkan] screenshot request failed: native Metal 4 presentation unavailable\n");
+        return;
+    }
     snprintf(shot_path, sizeof shot_path, "%s", path);
     shot_pending = 1;
 }
@@ -1676,6 +1824,10 @@ void rt_gpu_capture_frame(void);
 static PFN_vkQueuePresentKHR p_vkQueuePresentKHR;
 static uint64_t presents;
 void I_vulkan_1_dll_vkQueuePresentKHR(CPU *c) {
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkQueuePresentKHR", c);
+        return;
+    }
     VK_LOAD(vkQueuePresentKHR, RET((uint32_t)VK_ERROR_INITIALIZATION_FAILED));
     uint64_t present_number = __atomic_add_fetch(&presents, 1, __ATOMIC_RELAXED);
     static long shot_at = -1;
@@ -1763,6 +1915,10 @@ static VkQueryPool pools[64];
 static int pool_count;
 // vkCreateQueryPool(device, VkQueryPoolCreateInfo*, alloc, VkQueryPool*)
 void I_vulkan_1_dll_vkCreateQueryPool(CPU *c) {
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkCreateQueryPool", c);
+        return;
+    }
     VK_LOAD(vkCreateQueryPool, RET((uint32_t)VK_ERROR_INITIALIZATION_FAILED));
     const VkQueryPoolCreateInfo *create_info = PTR(A1);
     VkResult result = p_vkCreateQueryPool((VkDevice)PTR(A0), create_info, NULL, PTR(A3));
@@ -1777,6 +1933,10 @@ void I_vulkan_1_dll_vkCreateQueryPool(CPU *c) {
 static PFN_vkGetQueryPoolResults p_vkGetQueryPoolResults;
 // vkGetQueryPoolResults(device, pool, first, count, dataSize, data, stride, flags)
 void I_vulkan_1_dll_vkGetQueryPoolResults(CPU *c) {
+    if (mt8_native_guest_mode()) {
+        mt8_native_guest_invoke("vkGetQueryPoolResults", c);
+        return;
+    }
     VK_LOAD(vkGetQueryPoolResults, RET((uint32_t)VK_ERROR_INITIALIZATION_FAILED));
     VkQueryPool pool = (VkQueryPool)PTR(A1);
     VkQueryResultFlags flags = (VkQueryResultFlags)AN(7);

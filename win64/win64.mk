@@ -130,6 +130,14 @@ FW_RT_M += vulkan_ios.m
 FW_RT_C += no_macos_only.c
 # the game folder is usually on another computer there: its directory listings are cached (listing_cache.c)
 FW_RT_C += listing_cache.c
+else
+# Native Metal 4 guest renderer (runtime/native): opt-in at run time with MT8_NATIVE_GUEST=1 or
+# MT8_RENDERER_MODE=native; when neither is set every Vulkan call keeps its KosmicKrisp path.
+FW_RT_C += native/MT8NativeQueries.c native/FidelityFXGuest21.c native/FidelityFX21.c
+FW_RT_M += native/MT8NativeMetal4.m \
+           native/renderer/MT8NativeRenderer.m native/renderer/MT8NativeEngineBridge.m \
+           native/renderer/MT8NativeRT.m native/renderer/MT8NativeRTEngine.m \
+           native/renderer/MT8NativePlatform.m native/renderer/MT8NativeGuest.m
 endif
 RT_OBJ  = $(patsubst %.c,$(BUILD)/fw/%.o,$(FW_RT_C)) $(patsubst %.m,$(BUILD)/fw/%.o,$(FW_RT_M))
 # Stand-ins a game picks for Windows libraries a Mac doesn't have (runtime/optional/<name>.c): amd_ags, cuda,
@@ -147,7 +155,8 @@ HOST_EXTRA = tls.c window.m
 include $(FW)/host/host.mk
 RT_OBJ += $(HOST_OBJ)
 GAME_OBJ = $(patsubst %.c,$(BUILD)/game/%.o,$(GAME_SRC))
-FW_HDR  = $(wildcard $(W64)/runtime/*.h) $(HOST_HDR)
+FW_HDR  = $(wildcard $(W64)/runtime/*.h) $(wildcard $(W64)/runtime/native/*.h) \
+          $(wildcard $(W64)/runtime/native/renderer/*.h) $(HOST_HDR)
 
 $(BUILD)/fw/%.o: $(W64)/runtime/%.c $(FW_HDR)
 	@mkdir -p $(dir $@)
@@ -156,6 +165,7 @@ $(BUILD)/fw/crypt32.o $(BUILD)/fw/schannel.o: CFLAGS += $(OPENSSL_CFLAGS)
 $(BUILD)/fw/%.o: $(W64)/runtime/%.m $(FW_HDR)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -fobjc-arc -c $< -o $@
+$(BUILD)/fw/native/renderer/MT8NativePlatform.o: CFLAGS += -Wno-unguarded-availability-new
 $(BUILD)/game/%.o: %.c $(FW_HDR)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -166,7 +176,7 @@ ifeq ($(PLATFORM),macos)
 LDFLAGS ?= $(ARCH) -Wl,-export_dynamic -Wl,-segaddr,__GUEST,0x140000000 -Wl,-segaddr,__GUESTDLL,0x160000000 \
            -framework CoreGraphics -framework CoreFoundation -framework AppKit -framework QuartzCore \
            -framework AudioToolbox -framework CoreAudio -framework GameController -framework CoreHaptics -framework Metal \
-           -framework OpenGL -framework IOSurface -framework Security -framework IOKit
+           -framework MetalFX -framework OpenGL -framework IOSurface -framework Security -framework IOKit
 else
 # iOS loads an app at a random address, so segments can't hold the guest ranges: rt.c maps them when the app starts
 LDFLAGS ?= $(TARGET_FLAGS) -Wl,-export_dynamic \

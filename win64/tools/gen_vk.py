@@ -62,7 +62,9 @@ def argument(name, index, parameter):
 
 def thunk(return_type, name, parameters):
     """The host entry point and the shim for one command. Failed VkResults are logged (once per command and code):
-    a failed pipeline is a missing effect."""
+    a failed pipeline is a missing effect. In native guest mode the call goes to the independent Metal 4 guest
+    driver (runtime/native/renderer/MT8NativeGuest.m) instead of the host Vulkan loader; the mode is off unless
+    MT8_NATIVE_GUEST=1 or MT8_RENDERER_MODE=native is set, so every other game sees the same code as before."""
     if parameters.strip() == "void":
         declared = []
     else:
@@ -83,8 +85,16 @@ def thunk(return_type, name, parameters):
         when_missing = "RET(0);"
     else:
         raise SystemExit("%s: unhandled return type %r" % (name, return_type))
-    return ("static PFN_%s p_%s;\nvoid I_vulkan_1_dll_%s(CPU *c) { VK_LOAD(%s, %s); %s }\n"
-            % (name, name, name, name, when_missing, body))
+    return ("static PFN_%s p_%s;\n"
+            "void I_vulkan_1_dll_%s(CPU *c) {\n"
+            "    if (mt8_native_guest_mode()) {\n"
+            "        mt8_native_guest_invoke(\"%s\", c);\n"
+            "        return;\n"
+            "    }\n"
+            "    VK_LOAD(%s, %s);\n"
+            "    %s\n"
+            "}\n"
+            % (name, name, name, name, name, when_missing, body))
 
 
 def feature_names(header_text):
