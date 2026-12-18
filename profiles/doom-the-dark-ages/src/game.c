@@ -31,9 +31,10 @@ const RtGame rt_game = {
 };
 
 __attribute__((constructor)) static void mt8_game_environment_defaults(void) {
-    // Keep the macOS gamecontrollerd CoreHaptics busy-loop guard from the verified checkpoint; pad input is
-    // unaffected and RT_HAPTICS=on remains available to opt back in.
-    setenv("RT_HAPTICS", "off", 0);
+    // Native controller haptics are enabled by default through the off-thread controller_haptics module:
+    // 8BitDo Ultimate 2 Wireless and Xbox raw HID backends avoid CoreHaptics/gamecontrollerd entirely; other
+    // GameController pads use a finite-pulse CoreHaptics fallback guarded by a gamecontrollerd CPU watchdog.
+    // RT_HAPTICS=off remains an explicit kill switch (controller input is never coupled to haptics).
 
     const char *graphics = getenv("RT_GRAPHICS");
     const int wants_vulkan = graphics && (!strcmp(graphics, "kosmickrisp") || !strcmp(graphics, "vulkan") ||

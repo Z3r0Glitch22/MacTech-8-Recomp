@@ -123,7 +123,7 @@ ifneq ($(if $(PLATFORM_IS_IOS),,$(wildcard $(OPENSSL)/lib/libcrypto.a)),)
 OPENSSL_CFLAGS = -DRT_OPENSSL -I$(OPENSSL)/include
 OPENSSL_LIBS   = $(OPENSSL)/lib/libssl.a $(OPENSSL)/lib/libcrypto.a
 endif
-FW_RT_M = winhttp.m gamepad.m gpucapture.m opengl.m hidmouse.m
+FW_RT_M = winhttp.m gamepad.m controller_haptics.m gpucapture.m opengl.m hidmouse.m
 ifeq ($(PLATFORM_IS_IOS),1)
 # iOS has no OpenGL and no IOKit HID: no_macos_only.c answers for the two files as "not available"
 FW_RT_M := $(filter-out opengl.m hidmouse.m,$(FW_RT_M))

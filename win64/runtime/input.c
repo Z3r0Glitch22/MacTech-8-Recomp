@@ -31,6 +31,8 @@
 int gamepad_state(int user, uint8_t out[16], int guide);
 int gamepad_connected(int user);
 int gamepad_rumble(int user, uint16_t left, uint16_t right);
+int gamepad_haptics_supported(int user);
+void gamepad_enable(int enable);
 void gamepad_battery(int user, uint8_t *type, uint8_t *level);
 
 // ---------------- xinput1_4.dll ----------------
@@ -73,7 +75,7 @@ static void get_caps(CPU *c) {
         memset(PTR(caps), 0, CAPS_SIZE);
         wr8(caps + CAPS_TYPE, XINPUT_DEVTYPE_GAMEPAD);
         wr8(caps + CAPS_SUBTYPE, XINPUT_DEVSUBTYPE_GAMEPAD);
-        wr16(caps + CAPS_FLAGS, XINPUT_CAPS_FFB_SUPPORTED);
+        wr16(caps + CAPS_FLAGS, gamepad_haptics_supported((int)(uint32_t)A0) ? XINPUT_CAPS_FFB_SUPPORTED : 0);
         wr16(caps + CAPS_BUTTONS, ALL_BUTTONS);
         wr8(caps + CAPS_LEFT_TRIGGER, 0xFF);
         wr8(caps + CAPS_RIGHT_TRIGGER, 0xFF);
@@ -116,7 +118,8 @@ void I_xinput1_4_dll__3(CPU *c) {
 void I_xinput1_4_dll__4(CPU *c) {
     get_caps(c);
 }
-void I_xinput1_4_dll__5(CPU *c) {   // XInputEnable
+void I_xinput1_4_dll__5(CPU *c) {   // XInputEnable(enable)
+    gamepad_enable((uint32_t)A0 ? 1 : 0);
 }
 void I_xinput1_4_dll__7(CPU *c) {
     get_battery(c);
@@ -138,6 +141,7 @@ void I_xinput1_4_dll_XInputGetCapabilities(CPU *c) {
     get_caps(c);
 }
 void I_xinput1_4_dll_XInputEnable(CPU *c) {
+    gamepad_enable((uint32_t)A0 ? 1 : 0);
 }
 void I_xinput1_4_dll_XInputGetBatteryInformation(CPU *c) {
     get_battery(c);
@@ -155,7 +159,8 @@ void I_xinput1_3_dll__3(CPU *c) {
 void I_xinput1_3_dll__4(CPU *c) {
     get_caps(c);
 }
-void I_xinput1_3_dll__5(CPU *c) {   // XInputEnable
+void I_xinput1_3_dll__5(CPU *c) {   // XInputEnable(enable)
+    gamepad_enable((uint32_t)A0 ? 1 : 0);
 }
 void I_xinput1_3_dll__7(CPU *c) {
     get_battery(c);
@@ -176,6 +181,7 @@ void I_xinput1_3_dll_XInputGetCapabilities(CPU *c) {
     get_caps(c);
 }
 void I_xinput1_3_dll_XInputEnable(CPU *c) {
+    gamepad_enable((uint32_t)A0 ? 1 : 0);
 }
 void I_xinput1_3_dll_XInputGetBatteryInformation(CPU *c) {
     get_battery(c);

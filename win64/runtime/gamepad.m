@@ -1,9 +1,11 @@
 // Game controllers for XInput, on Apple's GameController framework (Xbox, PlayStation, Switch Pro and MFi
 // controllers, wired or Bluetooth). Up to four controllers take the XInput slots 0-3 in connection order.
-// Buttons and axes are mapped to the Xbox layout XInput reports; rumble goes through CoreHaptics.
+// Buttons and axes are mapped to the Xbox layout XInput reports. Haptics are handled off-thread by the
+// shared controller_haptics module (raw HID backends for 8BitDo/Xbox, guarded CoreHaptics fallback);
+// input remains on GameController even when a controller has no supported haptics backend.
 #import <GameController/GameController.h>
-#import <CoreHaptics/CoreHaptics.h>
 #include "rt.h"
+#include "controller_haptics.h"
 #include <pthread.h>
 #include <stdatomic.h>
 
@@ -27,9 +29,6 @@ enum {   // XINPUT_GAMEPAD buttons
 
 typedef struct {
     GCController *controller;
-    CHHapticEngine *engine;
-    id<CHHapticAdvancedPatternPlayer> player;
-    float rumble;   // the intensity playing now, 0-1
     uint32_t packet_number;   // XINPUT_STATE.dwPacketNumber: changes whenever the state does
     uint8_t last_state[12];   // XINPUT_GAMEPAD as last reported
 } Pad;
@@ -64,6 +63,7 @@ static void controller_connected(GCController *controller) {
     if (slot >= 0 && !pads[slot].controller && controller.extendedGamepad) {
         pads[slot] = (Pad){ .controller = controller };
         controller.playerIndex = (GCControllerPlayerIndex)slot;
+        mt8_ch_bind_gc(slot, controller);
         rt_log("[gamepad] %s connected as player %d\n", controller.vendorName.UTF8String ?: "controller", slot + 1);
     }
     pthread_mutex_unlock(&pads_mutex);
@@ -73,8 +73,8 @@ static void controller_disconnected(GCController *controller) {
     pthread_mutex_lock(&pads_mutex);
     for (int i = 0; i < MAX_PADS; i++)
         if (pads[i].controller == controller) {
-            [pads[i].engine stopWithCompletionHandler:nil];
             pads[i] = (Pad){ 0 };
+            mt8_ch_unbind_gc(i);
             rt_log("[gamepad] player %d disconnected\n", i + 1);
         }
     pthread_mutex_unlock(&pads_mutex);
@@ -112,7 +112,12 @@ static int16_t thumbstick_axis(float value) {
 }
 
 // XINPUT_STATE: dwPacketNumber +0, wButtons +4, bLeftTrigger +6, bRightTrigger +7, sThumbLX/LY/RX/RY +8..+14
+static void haptics_log_bridge(const char *line) {
+    rt_log("%s", line);
+}
 void gamepad_start(void) {   // cocoa.c, at app start (main thread)
+    mt8_ch_set_log_callback(haptics_log_bridge);
+    mt8_ch_start();
     pthread_once(&start_once, start_watching);
 }
 
@@ -191,83 +196,38 @@ int gamepad_connected(int user) {
     return connected;
 }
 
-// XInputSetState: the two motors (0-65535) become one haptic intensity, played as a continuous event whose
-// intensity follows the game's requests.
-//
-// RT_HAPTICS turns the CoreHaptics side off, which some Macs need: with a controller connected, a live haptic
-// client can send gamecontrollerd into a busy loop at ~190% CPU on two threads, and the game loses more frames the
-// longer it runs (measured: 70 -> under 20 fps while the daemon climbed 100 -> 190%; frame time 5.3 -> 9.9 ms).
-// The engine alone measured harmless (~6%); it is the continuous pattern player below that the daemon churns on.
-// RT_HAPTICS=off never touches CoreHaptics: pad input works, rumble does not.
-static int haptics_off(void) {
-    const char *mode = getenv("RT_HAPTICS");
-    return mode && !strcmp(mode, "off");
-}
-static void rumble_locked(Pad *pad, float level) {
-    if (!pad->controller.haptics)
-        return;
-    if (!pad->engine) {
-        pad->engine = [pad->controller.haptics createEngineWithLocality:GCHapticsLocalityDefault];
-        if (!pad->engine)
-            return;
-        pad->engine.playsHapticsOnly = YES;
-        pad->engine.autoShutdownEnabled = NO;
-        NSError *error = nil;
-        if (![pad->engine startAndReturnError:&error]) {
-            pad->engine = nil;
-            return;
-        }
-        CHHapticEvent *event =
-            [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
-                                          parameters:@[ [[CHHapticEventParameter alloc]
-                                                         initWithParameterID:CHHapticEventParameterIDHapticIntensity
-                                                                       value:1.0f] ]
-                                        relativeTime:0
-                                            duration:3600];
-        CHHapticPattern *pattern = [[CHHapticPattern alloc] initWithEvents:@[ event ] parameters:@[] error:&error];
-        pad->player = pattern ? [pad->engine createAdvancedPlayerWithPattern:pattern error:&error] : nil;
-        if (!pad->player) {
-            [pad->engine stopWithCompletionHandler:nil];
-            pad->engine = nil;
-            return;
-        }
+// XInputSetState: the two motors (0-65535) are passed unchanged and independently to the haptics manager.
+// The game thread never touches CoreHaptics or IOHID directly: it only timestamps and queues the command
+// (and the worker applies it on its own thread). Every distinct left/right pair is preserved in the event
+// ring; RT_HAPTICS_TRACE=1 logs each original event with its timestamp. XInputSetState still returns success
+// for any connected controller even if the haptics backend is unsupported or disabled, so input is never
+// coupled to haptics availability.
+static atomic_int xinput_enabled = 1;
+void gamepad_enable(int enable) {
+    xinput_enabled = enable ? 1 : 0;
+    if (!enable) {
+        for (int i = 0; i < MAX_PADS; i++)
+            mt8_ch_set_rumble(i, 0, 0);
     }
-    if (level == pad->rumble)
-        return;
-    NSError *error = nil;
-    if (level <= 0) {
-        [pad->player pauseAtTime:CHHapticTimeImmediate error:&error];
-    } else {
-        CHHapticDynamicParameter *intensity =
-            [[CHHapticDynamicParameter alloc] initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl
-                                                            value:level
-                                                     relativeTime:0];
-        [pad->player sendParameters:@[ intensity ] atTime:CHHapticTimeImmediate error:&error];
-        if (pad->rumble <= 0) {
-            if (pad->player.isMuted)
-                pad->player.isMuted = NO;
-            if (![pad->player resumeAtTime:CHHapticTimeImmediate error:&error])
-                [pad->player startAtTime:CHHapticTimeImmediate error:&error];
-        }
-    }
-    pad->rumble = level;
 }
 int gamepad_rumble(int user, uint16_t left, uint16_t right) {
     pthread_once(&start_once, start_watching);
     if (user < 0 || user >= MAX_PADS)
         return 0;
     pthread_mutex_lock(&pads_mutex);
-    Pad *pad = &pads[user];
-    int ok = pad->controller.extendedGamepad != nil;
-    if (ok && !haptics_off()) {   // off: the pad is still reported as connected, only the haptics are skipped
-        float level = (float)(left > right ? left : right) / 65535.0f;
-        @try {
-            rumble_locked(pad, level);
-        } @catch (NSException *exception) {
-        }
-    }
+    int connected = pads[user].controller.extendedGamepad != nil;
     pthread_mutex_unlock(&pads_mutex);
-    return ok;
+    if (!connected)
+        return 0;
+    if (!xinput_enabled)
+        left = right = 0;
+    mt8_ch_set_rumble(user, left, right);
+    return 1;
+}
+int gamepad_haptics_supported(int user) {
+    if (user < 0 || user >= MAX_PADS)
+        return 0;
+    return mt8_ch_slot_haptics_supported(user) ? 1 : 0;
 }
 
 // XINPUT_BATTERY_INFORMATION { BatteryType, BatteryLevel }

@@ -77,7 +77,7 @@ Shaders built by an older `sm3msl` must be rebuilt (`make shaders`): the vertex 
 | Audio | `dsound.c`: DirectSound 8 buffers mixed onto a `host/audio.h` stream; `xaudio2_9.c`; `mmio.c` (wave files) |
 | Video, music | `dshow.m`: DirectShow graphs played through AVFoundation (music); Bink through the game's own `binkw32.dll`, translated as a module |
 | Memory | `gheap.c`: the guest heap on mimalloc with `RT_F_GUEST_MIMALLOC` (`RT_HEAP_MB`, default 1536) |
-| Controllers | `win64/runtime/gamepad.m`: GameController as XInput, shared with the 64-bit runtime |
+| Controllers | `win64/runtime/gamepad.m`: GameController as XInput, shared with the 64-bit runtime; `win64/runtime/controller_haptics.m`: native capability detection, raw HID haptics (8BitDo Ultimate 2 Wireless, Xbox), off-thread XInput motor queue and guarded CoreHaptics fallback |
 | Scripted input | `dinput8.c`: `rt_game.dinput_filter` (`RtDinputFilter`, `rt32.h`) lets a game change the keyboard and mouse state DirectInput reports and drop buffered key events (keys a script holds, taps or disables); `rt_dinput_key_down` (the user's key) and `rt_dinput_queue_key_event` for the game's own code |
 | Steam, network | `steam32.c` (Steamworks SDK 1.41 flat API), `winsock.c` |
 

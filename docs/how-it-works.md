@@ -109,7 +109,7 @@ game.c + win64/runtime/ ────────────clang──▶ runti
 |---|---|
 | Files, memory, heaps, threads, synchronization, time (kernel32) | POSIX and Darwin |
 | Windows, messages, input, display modes (user32) | Cocoa |
-| XInput | GameController, with rumble through CoreHaptics |
+| XInput | GameController for input; off-thread haptics in `controller_haptics.m` (raw HID reports for 8BitDo Ultimate 2 Wireless and Xbox controllers, guarded CoreHaptics fallback for other GameController pads) |
 | DirectInput 8 (keyboard, mouse) | AppKit events |
 | Sockets (Winsock) | BSD sockets |
 | WinHTTP | NSURLSession |
