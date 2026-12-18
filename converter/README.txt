@@ -1,4 +1,4 @@
-Mac Tech 8 Converter 1.0.1 (Beta 1)
+Mac Tech 8 Converter 1.0.2 (Hotfix)
 ===================================
 
 Mac Tech 8 Converter turns your legitimately owned DOOM: The Dark Ages installation (Steam build 27066359)
@@ -17,7 +17,7 @@ Quick start
    - Native Metal 4 (recommended, and the converted app's default): native ARM64 Metal 4 renderer with
      hardware ray tracing and MetalFX.
    - KosmicKrisp (Vulkan fallback): the original Vulkan/KosmicKrisp path (requires the KosmicKrisp driver,
-     which is not bundled in this beta). The converted app itself still defaults to Native Metal 4 unless
+     which is not bundled in this hotfix release). The converted app itself still defaults to Native Metal 4 unless
      launched with RT_GRAPHICS=kosmickrisp (or MT8_RENDERER_MODE=historical).
 5. Click Convert (or Clean Rebuild to start from scratch). The converter translates the executable and
    bink2w64.dll, prepares the native engine overrides, runs a local bootstrap pass to dump and translate the

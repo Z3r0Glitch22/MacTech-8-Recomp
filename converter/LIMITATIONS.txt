@@ -1,14 +1,22 @@
-Known limitations (Beta 1)
-==========================
-- This is a prerelease beta, not a stable release.
+Known limitations (1.0.2 Hotfix)
+=================================
+- This is a prerelease hotfix for the experimental beta, not a stable release.
 - Signing: the converter app and the app it produces are ad-hoc signed only. No Apple Developer ID signing or
   notarization is configured; Gatekeeper may require right-click > Open or Open Anyway on first launch.
-- GPU timeout/freeze fix: Beta 1 adds recoverable handling for Metal 4 command-queue timeout feedback under
-  working-set pressure and an earlier memory governor (idle MTL4 command-pool release, RT cache trim, ICB/arena
-  chunk re-pack) plus 1024-command ICB chunk rounding. It targets the round-7 freeze reproduced in the area
-  after m1_intro with the pause/bindings menu open (MTL4CommandQueueErrorDomain code 1 at 18.55 GB / 19.07 GB).
-  The user replay of that scenario on Beta 1 is pending confirmation. If a timeout recurs, logs will contain
-  GPUTIMEOUT, MEMGOV-CRIT and (only after 8 consecutive failed commits) GPUFAULT.
+- GPU memory-pressure fix: 1.0.2 adds automatic cold-BLAS compaction (compacted-size query + copyAndCompact into
+  a smaller destination behind the engine's stable token/resource-ID mapping, 128 MB in-flight cap) and an
+  emergency pressure governor tier (>=85% working set, available memory <768 MB, or swap >2560 MB: idle command
+  cache keep=8 and forced ICB epoch re-pack on entry). Recoverable queue timeouts also advance the ICB epoch.
+  This targets the round-8 memory growth (live AS ~9.5 GB + ICB ~1.53 GB pushing allocation to 19.36 GB against
+  the 19.07 GB working set, then nine consecutive timeouts). Round-9/15 validation caught and fixed a job-kind bug
+  and a token sweep enumeration bug, then added a cold-sweep query pass for BLAS that settle after loading.
+  Post-fix validation shows live ASCOMPACT swaps and active sweeps, but live heavy-scene testing still reaches
+  ~18-19 GB Metal allocation and recoverable queue timeouts can still occur; compaction is active yet does not
+  yet eliminate all working-set pressure. Further memory tuning/replay remains pending. Set MT8_AS_COMPACT=0 to
+  disable compaction for diagnostics;
+  MT8_AS_COMPACT_MB=16..512 changes the in-flight destination cap (default 128 MB). Logs report ASCOMPACT swaps,
+  ascomp_swaps/ascomp_saved_mb/ascomp_inflight_mb, GPUTIMEOUT, MEMGOV-CRIT/MEMGOV-EMERG and (only after 8
+  consecutive failed commits) GPUFAULT.
 - Controller haptics: the 8BitDo Ultimate 2 Wireless raw HID backend and the event/telemetry path have been
   physically exercised in earlier test rounds (0 haptic errors, gamecontrollerd mean CPU ~0%). The Xbox raw HID
   backends (Bluetooth PID report 3, USB GIP report 1, Xbox 360 wired packet) are implemented but not yet
@@ -31,14 +39,13 @@ Known limitations (Beta 1)
   refuses to start with static BLAS caching if neither ssbo_writes.txt nor ssbo.txt is present/valid.
   Refined write tracking (the preserved 585-entry ssbo_writes.txt) can be supplied manually as an optimization.
 - Memory/performance: the preserved checkpoint's memory-stabilization work is included (placement-heap image
-  aliasing, lazy buffers/commands, bounded TLAS aux, completion-safe AS retirement). In longer gameplay streaming
-  on a 24 GB M4 Pro, tracked Metal allocation reached about 11.5 GB with about 5.8k live acceleration structures
-  (~2.1 GB); the round-7 area/pause scenario reached 18.55 GB against a 19.07 GB working set before the new
-  governor/timeout recovery. This leaves limited headroom on 24 GB machines and makes the Beta 1 pressure
-  handling important to verify in user replay.
+  aliasing, lazy buffers/commands, bounded TLAS aux, completion-safe AS retirement) plus automatic cold-BLAS
+  compaction and the 1.0.2 pressure governor. Heavy scenes can still raise tracked allocation; 24 GB machines
+  have limited headroom and long soak validation remains bounded rather than exhaustive.
 - Validation scope: automated launch, Steam auth/ownership, native Metal 4 rendering, ray tracing, MetalFX
   upscaling (when selected), gameplay entry from an existing save, autosave writing and multi-minute stability
-  samples were validated for the 1.0.0 rc1 base. Exhaustive full-game long soak, every level/transition, manual
+  samples were validated for the 1.0.0 rc1 base; the 1.0.2 compaction change is validated by native RT selftest
+  checks and live round-9 user replay in progress. Exhaustive full-game long soak, every level/transition, manual
   save-slot management and every input device were not exhaustively exercised.
 - Shader generation: conversion runs a local Vulkan capture pass with the bundled MoltenVK strict Metal 4 library
   and compiles shaders with Xcode's Metal Toolchain (Xcode 26+ may require installing the MetalToolchain component).

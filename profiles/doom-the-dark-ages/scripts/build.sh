@@ -163,7 +163,7 @@ done
 if [ ! -s "$PKG_AOT/ssbo_writes.txt" ] && [ ! -s "$PKG_AOT/ssbo.txt" ]; then
     die "Guest AOT output has no SSBO write map before packaging"
 fi
-/usr/bin/make -s PYTHON="$PYTHON" package APP_FLAGS="--resource $PKG_AOT=guest-aot --version 1.0.1 --min-macos 26.0 --icon $FW/tools/studio/icon.png" \
+/usr/bin/make -s PYTHON="$PYTHON" package APP_FLAGS="--resource $PKG_AOT=guest-aot --version 1.0.2 --min-macos 26.0 --icon $FW/tools/studio/icon.png" \
     > build/logs/package.log 2>&1 || { tail -60 build/logs/package.log >&2; die "Packaging failed (see build/logs/package.log)"; }
 APP="$ROOT/build/DOOM The Dark Ages.app"
 [ -d "$APP" ] || die "Expected app bundle was not produced: $APP"
