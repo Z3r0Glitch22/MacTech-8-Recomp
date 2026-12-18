@@ -36,10 +36,16 @@ extern uint64_t rt_last_surface_hwnd;
 static _Atomic int g_gpuFault = 0;
 static _Atomic uint64_t g_gpuFaultCode = 0, g_gpuFaultSerial = 0;
 static _Atomic uint64_t g_gpuQueueErrorCount = 0;
+static _Atomic int g_gpuTimeoutStreak = 0;
 static _Atomic uint64_t g_lastGovMs = 0;
-static _Atomic int g_lastGovPressure = 0;
+static _Atomic uint64_t g_lastCritLogMs = 0;
+static _Atomic int g_memGovCritical = 0;
+static _Atomic int g_forceMemReclaim = 0;
+static _Atomic uint32_t g_icbPurgeEpoch = 2;
+static _Atomic int g_heavyCmdCount;
 static void ng_log_mem_snapshot(const char *tag);
 static void ng_memory_governor_tick(void);
+static void ng_command_cache_trim(NSUInteger keepLimit, BOOL purgeIdleChunks);
 static long g_traceFrame = 0;
 static _Atomic int g_traceLines = 0;
 static uint64_t ng_present_count(void);
@@ -202,6 +208,7 @@ enum { NG_T_PREP=0, NG_T_PREP_STATE, NG_T_PREP_VB, NG_T_PREP_BIND, NG_T_BIND_HIT
 static _Atomic uint64_t g_ngt[NG_T_COUNT];
 #define NGT_ADD(i, dt) atomic_fetch_add(&g_ngt[i], (uint64_t)(dt))
 static _Atomic uint64_t g_dbg_arena_bytes, g_dbg_icb_cmds, g_dbg_icb_chunks, g_dbg_desc_bytes, g_dbg_desc_bufs, g_dbg_tlas_aux_bytes, g_dbg_mem_bytes, g_dbg_mem_max, g_dbg_img_bytes, g_dbg_img_max;
+static _Atomic uint64_t g_dbg_live_icb_bytes;
 static _Atomic uint64_t g_dbg_live_img_bytes, g_dbg_live_img_count, g_dbg_img_created, g_dbg_img_destroyed, g_dbg_live_mtl_buf_bytes, g_dbg_live_tlas_aux_bytes, g_dbg_live_accel_recycle_bytes, g_dbg_live_desc_bytes;
 #define NG_IMG_HIST_N 256
 static _Atomic uint64_t g_img_hist_bytes[NG_IMG_HIST_N], g_img_hist_count[NG_IMG_HIST_N];
@@ -674,7 +681,7 @@ static void ng_log_mem_snapshot(const char *tag) {
     ng_sys_mem_snapshot(&sw, &fm, &am);
     MT8RTStats rst; memset(&rst, 0, sizeof rst);
     if (g_ng_dev && g_ng_dev.rtCtx) mt8_rt_context_stats(g_ng_dev.rtCtx, &rst);
-    NG_LOG("MEMSNAP %s mtl_mb=%.0f maxws_mb=%.0f mem_live_mb=%.0f buf_live_mb=%.0f img_phys_mb=%.0f img_logical_mb=%.0f accel_live=%llu accel_mb=%.0f accel_retired=%llu recycle_mb=%.0f tlas_aux_mb=%.0f swap_mb=%.0f free_mb=%.0f avail_mb=%.0f fault=%d",
+    NG_LOG("MEMSNAP %s mtl_mb=%.0f maxws_mb=%.0f mem_live_mb=%.0f buf_live_mb=%.0f img_phys_mb=%.0f img_logical_mb=%.0f accel_live=%llu accel_mb=%.0f accel_retired=%llu recycle_mb=%.0f tlas_aux_mb=%.0f icb_live_mb=%.1f icb_chunks=%llu heavy=%d swap_mb=%.0f free_mb=%.0f avail_mb=%.0f fault=%d",
            tag ? tag : "?",
            g_mtl_device ? (double)g_mtl_device.currentAllocatedSize / 1e6 : 0.0,
            g_mtl_device ? (double)g_mtl_device.recommendedMaxWorkingSetSize / 1e6 : 0.0,
@@ -684,37 +691,69 @@ static void ng_log_mem_snapshot(const char *tag) {
            (double)atomic_load(&g_dbg_img_logical_live_bytes) / 1e6,
            (unsigned long long)rst.live_accels, (double)rst.live_accel_bytes / 1e6, (unsigned long long)rst.retired_pending,
            (double)rst.accel_recycle_bytes / 1e6, (double)atomic_load(&g_dbg_live_tlas_aux_bytes) / 1e6,
+           (double)atomic_load(&g_dbg_live_icb_bytes) / 1e6, (unsigned long long)atomic_load(&g_dbg_icb_chunks),
+           (int)atomic_load(&g_heavyCmdCount),
            (double)sw / (1024.0 * 1024.0), (double)fm, (double)am, (int)atomic_load(&g_gpuFault));
 }
 static void ng_memory_governor_tick(void) {
     if (!g_mtl_device || !g_ng_dev) return;
     uint64_t now = ng_now_ns() / 1000000ull;
-    uint64_t last = atomic_load_explicit(&g_lastGovMs, memory_order_relaxed);
-    if (now - last < 500ull) return;
-    if (!atomic_compare_exchange_strong(&g_lastGovMs, &last, now)) return;
+    int forced = atomic_exchange(&g_forceMemReclaim, 0);
+    if (!forced) {
+        uint64_t last = atomic_load_explicit(&g_lastGovMs, memory_order_relaxed);
+        if (now - last < 500ull) return;
+        if (!atomic_compare_exchange_strong(&g_lastGovMs, &last, now)) return;
+    } else {
+        atomic_store_explicit(&g_lastGovMs, now, memory_order_relaxed);
+    }
     uint64_t sw = 0, fm = 0, am = 0;
     ng_sys_mem_snapshot(&sw, &fm, &am);
     uint64_t mtl = g_mtl_device.currentAllocatedSize;
     uint64_t maxws = g_mtl_device.recommendedMaxWorkingSetSize ? g_mtl_device.recommendedMaxWorkingSetSize : (16ull << 30);
-    BOOL over = (mtl > maxws * 7 / 10) || (sw > (512ull << 20)) || (am < 1024ull);
-    int press = over ? 1 : 0;
-    int prev = atomic_exchange(&g_lastGovPressure, press);
-    if (over) {
+    /* Note: vm.swapusage on a machine that has been up for a while can have a baseline
+     * of ~1 GB before the game starts, so swap thresholds must sit above that baseline. */
+    BOOL over = (mtl > maxws * 68 / 100) || (sw > (2048ull << 20)) || (am < 2048ull);
+    BOOL criticalNow = (mtl > maxws * 72 / 100) || (sw > (3072ull << 20)) || (am < 1280ull);
+    int wasCrit = atomic_load_explicit(&g_memGovCritical, memory_order_relaxed);
+    BOOL critical = criticalNow || forced ||
+                    (wasCrit && ((mtl > maxws * 69 / 100) || (sw > (3072ull << 20)) || (am < 1536ull)));
+    int prevCrit = atomic_exchange(&g_memGovCritical, critical ? 1 : 0);
+    BOOL entered = critical && !prevCrit;
+    if (entered) {
+        uint32_t ep = atomic_fetch_add(&g_icbPurgeEpoch, 1) + 1;
+        NG_LOG("MEMGOV critical enter mtl_mb=%.0f/%.0f swap_mb=%.0f avail_mb=%.0f icb_live_mb=%.1f heavy=%d icb_epoch=%u forced=%d",
+               (double)mtl / 1e6, (double)maxws / 1e6, (double)sw / (1024.0 * 1024.0), (double)am,
+               (double)atomic_load(&g_dbg_live_icb_bytes) / 1e6, (int)atomic_load(&g_heavyCmdCount), ep, forced);
+    }
+    BOOL critLog = NO;
+    uint64_t lastCL = atomic_load_explicit(&g_lastCritLogMs, memory_order_relaxed);
+    if (critical && (entered || forced || now - lastCL >= 2000ull)) {
+        if (atomic_compare_exchange_strong(&g_lastCritLogMs, &lastCL, now)) critLog = YES;
+    }
+    if (over || critical) {
         /* Reclaim optional resources first; never lower rendering quality silently. */
         if (g_ng_dev.rtCtx) {
+            uint64_t freed = 0;
             [g_ngResLock lock];
             mt8_rt_context_reap(g_ng_dev.rtCtx, NULL);
-            if (mtl > maxws * 8 / 10 || sw > (1024ull << 20)) {
-                uint64_t freed = 0;
+            if (critical || mtl > maxws * 8 / 10 || sw > (1024ull << 20)) {
                 mt8_rt_context_trim(g_ng_dev.rtCtx, &freed);
-                if (freed) NG_LOG("MEMGOV trimmed_rt_cache_mb=%.1f", (double)freed / 1e6);
             }
             [g_ngResLock unlock];
+            if (freed) NG_LOG("MEMGOV trimmed_rt_cache_mb=%.1f", (double)freed / 1e6);
         }
-        static _Atomic int trims; if (atomic_fetch_add(&trims, 1) < 24 || prev != press) {
-            ng_log_mem_snapshot(prev != press ? "MEMGOV-PRESSURE" : "MEMGOV");
+        if (critical) {
+            /* Under working-set pressure release older idle command-buffer pools (their MTL4
+             * allocator / command-buffer / argument-table backing stores are not part of the
+             * engine's resource accounting) and re-pack idle ICB/arena chunks once per epoch. */
+            ng_command_cache_trim(16, YES);
         }
-    } else if (prev && !press) {
+        static _Atomic int trims;
+        int tr = atomic_fetch_add(&trims, 1) + 1;
+        if (critLog || tr <= 24 || forced) {
+            ng_log_mem_snapshot(critical ? "MEMGOV-CRIT" : "MEMGOV");
+        }
+    } else if (prevCrit) {
         ng_log_mem_snapshot("MEMGOV-CLEAR");
     }
 }
@@ -1183,6 +1222,7 @@ typedef struct NGDescCacheEnt {
     uint64_t lastBegunSerial, lastDoneSerial;
     BOOL heavyRegistered;
     BOOL lockedBusy;
+    uint32_t icbPurgeEpoch;
 }
 @property (nonatomic, strong) NGDevice *device;
 @property (nonatomic, strong) id<MTL4CommandAllocator> allocator;
@@ -1250,6 +1290,7 @@ typedef struct NGDescCacheEnt {
 - (void)endActiveEncoders;
 - (BOOL)ensureMetalObjects;
 - (void)releaseMetalObjects;
+- (uint64_t)purgeCachedChunks;
 @end
 static NSMutableSet *g_heavyCmds = nil;
 static pthread_mutex_t g_heavyCmdLock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
@@ -1272,6 +1313,7 @@ static void ng_dc_flush(NGCommand *cmd);
         usedStrong = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
         _profCompTag = 2; _profCurTag = 0; _profPassTag = 0; _profN = 0; profBase = 0; profHasSlice = 0;
         descCache = NULL; descCacheCap = 0; descGen = 1;
+        icbPurgeEpoch = 1;
     }
     return self;
 }
@@ -1290,11 +1332,7 @@ static void ng_dc_flush(NGCommand *cmd);
         pthread_mutex_unlock(&g_heavyCmdLock);
         heavyRegistered = NO;
     }
-    if (dev) {
-        for (id b in _arenaChunks) [dev removeResidentLater:(id<MTLAllocation>)b];
-        for (id b in _tempBuffers) [dev removeResidentLater:(id<MTLAllocation>)b];
-        for (id b in _icbChunks) [dev removeResidentLater:(id<MTLAllocation>)b];
-    }
+    if (_arenaChunks.count || _tempBuffers.count || _icbChunks.count) [self purgeCachedChunks];
     ng_ps_free(&usedSet);
 }
 - (BOOL)ensureMetalObjects {
@@ -1343,6 +1381,55 @@ static void ng_dc_flush(NGCommand *cmd);
     }
 }
 - (void)useResident:(id<MTLAllocation>)a { [self.device useResident:a]; }
+
+// Drop cached ICB/arena/temp allocations attached to this command buffer. Caller
+// must guarantee the command is idle (not recording and not in flight).
+- (uint64_t)purgeCachedChunks {
+    uint64_t freed = 0;
+    NGDevice *dev = self.device;
+    if (self.icbChunks.count) {
+        for (NSUInteger i = 0; i < self.icbChunks.count; i++) {
+            id<MTLAllocation> icb = self.icbChunks[i];
+            uint64_t sz = [(id)icb allocatedSize];
+            freed += sz;
+            if (sz) {
+                uint64_t cur = atomic_load(&g_dbg_live_icb_bytes);
+                if (cur >= sz) atomic_fetch_sub(&g_dbg_live_icb_bytes, sz); else atomic_store(&g_dbg_live_icb_bytes, 0);
+            }
+            NSUInteger cap = i < self.icbCaps.count ? [self.icbCaps[i] unsignedIntegerValue] : 0;
+            if (cap) {
+                uint64_t cur = atomic_load(&g_dbg_icb_cmds);
+                if (cur >= cap) atomic_fetch_sub(&g_dbg_icb_cmds, cap); else atomic_store(&g_dbg_icb_cmds, 0);
+            }
+            if (atomic_load(&g_dbg_icb_chunks)) atomic_fetch_sub(&g_dbg_icb_chunks, 1);
+            if (dev) [dev removeResidentLater:icb];
+        }
+        [self.icbChunks removeAllObjects];
+        [self.icbCaps removeAllObjects];
+    }
+    self.icbChunkIdx = 0; self.icbNext = 0;
+    if (self.arenaChunks.count) {
+        for (id<MTLBuffer> b in self.arenaChunks) {
+            uint64_t sz = b.length ? (uint64_t)b.length : 0;
+            uint64_t asz = b.allocatedSize ? (uint64_t)b.allocatedSize : sz;
+            freed += asz;
+            uint64_t cur = atomic_load(&g_dbg_arena_bytes);
+            if (cur >= sz) atomic_fetch_sub(&g_dbg_arena_bytes, sz); else atomic_store(&g_dbg_arena_bytes, 0);
+            if (dev) [dev removeResidentLater:(id<MTLAllocation>)b];
+        }
+        [self.arenaChunks removeAllObjects];
+    }
+    self.arenaIdx = 0; self.arenaCursor = 0; self.arenaCurrent = nil;
+    if (self.tempBuffers.count) {
+        for (id<MTLAllocation> b in self.tempBuffers) {
+            uint64_t sz = [(id)b allocatedSize];
+            freed += sz;
+            if (dev) [dev removeResidentLater:b];
+        }
+        [self.tempBuffers removeAllObjects];
+    }
+    return freed;
+}
 
 - (uint64_t)arenaAlloc:(NSUInteger)size cpu:(uint8_t **)cpu {
     size = (size + 255) & ~(NSUInteger)255;
@@ -1444,6 +1531,15 @@ static void ng_dc_flush(NGCommand *cmd);
     ng_ps_clear(&usedSet);
     if (usedStrong) CFArrayRemoveAllValues(usedStrong);
     self.ib = nil; self.ibOffset = 0; self.ibType = VK_INDEX_TYPE_UINT16;
+    {
+        // Under memory pressure, re-pack ICB/arena chunks once at the new pressure epoch so stale
+        // over-sized chunks from earlier heavy sections stop pinning the GPU working set.
+        uint32_t ep = atomic_load_explicit(&g_icbPurgeEpoch, memory_order_relaxed);
+        if (ep != icbPurgeEpoch && inFlight <= 0) {
+            (void)[self purgeCachedChunks];
+            icbPurgeEpoch = ep;
+        }
+    }
     self.arenaIdx = 0; self.arenaCursor = 0; self.arenaCurrent = nil;
     self.icbChunkIdx = 0; self.icbNext = 0;
     self.pushVersion = 0; self.pushHigh = 0; self.pushScanVersion = 0xffffffffu;
@@ -1704,27 +1800,64 @@ static NGCommand *ng_new_command(NGDevice *dev) {
      * vkBeginCommandBuffer and trimmed by an LRU cache once batches complete. */
     return c;
 }
-static void ng_trim_command_metal_cache(void) {
-    NSMutableArray *cand = nil;
+static void ng_command_cache_trim(NSUInteger keepLimit, BOOL purgeIdleChunks) {
+    uint32_t epoch = atomic_load_explicit(&g_icbPurgeEpoch, memory_order_relaxed);
+    uint64_t mtlBefore = g_mtl_device ? g_mtl_device.currentAllocatedSize : 0;
     pthread_mutex_lock(&g_heavyCmdLock);
-    if (atomic_load(&g_heavyCmdCount) > NG_HEAVY_CMD_LIMIT && g_heavyCmds) {
-        cand = [NSMutableArray arrayWithCapacity:g_heavyCmds.count];
-        for (NSValue *v in g_heavyCmds) {
+    if (!g_heavyCmds) { pthread_mutex_unlock(&g_heavyCmdLock); return; }
+    NSMutableArray *cand = [NSMutableArray arrayWithCapacity:g_heavyCmds.count];
+    for (NSValue *v in g_heavyCmds) {
+        NGCommand *c = (__bridge NGCommand *)[v pointerValue];
+        if (!c) continue;
+        if (c->lockedBusy || c.recording || c->inFlight > 0) continue;
+        if (c->lastDoneSerial == 0 || c->lastBegunSerial > c->lastDoneSerial) continue;
+        [cand addObject:v];
+    }
+    [cand sortUsingComparator:^NSComparisonResult(NSValue *va, NSValue *vb) {
+        NGCommand *a = (__bridge NGCommand *)[va pointerValue];
+        NGCommand *b = (__bridge NGCommand *)[vb pointerValue];
+        if (a->lastDoneSerial < b->lastDoneSerial) return NSOrderedAscending;
+        if (a->lastDoneSerial > b->lastDoneSerial) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+    uint64_t freedTotal = 0; NSUInteger purged = 0, released = 0;
+    if (purgeIdleChunks) {
+        for (NSValue *v in cand) {
             NGCommand *c = (__bridge NGCommand *)[v pointerValue];
-            if (!c) continue;
-            if (c->lockedBusy || c.recording || c->inFlight > 0 || c->lastDoneSerial == 0 || c->lastBegunSerial > c->lastDoneSerial) continue;
-            [cand addObject:c];
+            if (c->icbPurgeEpoch == epoch) continue;
+            freedTotal += [c purgeCachedChunks];
+            c->icbPurgeEpoch = epoch;
+            purged++;
         }
-        [cand sortUsingComparator:^NSComparisonResult(NGCommand *a, NGCommand *b) {
-            if (a->lastDoneSerial < b->lastDoneSerial) return NSOrderedAscending;
-            if (a->lastDoneSerial > b->lastDoneSerial) return NSOrderedDescending;
-            return NSOrderedSame;
-        }];
-        NSUInteger over = (NSUInteger)atomic_load(&g_heavyCmdCount) - NG_HEAVY_CMD_LIMIT;
+    }
+    NSUInteger heavy = (NSUInteger)atomic_load(&g_heavyCmdCount);
+    if (heavy > keepLimit) {
+        NSUInteger over = heavy - keepLimit;
         NSUInteger nn = MIN(over, cand.count);
-        for (NSUInteger i = 0; i < nn; i++) [(NGCommand *)cand[i] releaseMetalObjects];
+        for (NSUInteger i = 0; i < nn; i++) {
+            NGCommand *c = (__bridge NGCommand *)[cand[i] pointerValue];
+            if (purgeIdleChunks && c->icbPurgeEpoch != epoch) {
+                freedTotal += [c purgeCachedChunks];
+                c->icbPurgeEpoch = epoch;
+                purged++;
+            }
+            [c releaseMetalObjects];
+            released++;
+        }
     }
     pthread_mutex_unlock(&g_heavyCmdLock);
+    uint64_t mtlAfter = g_mtl_device ? g_mtl_device.currentAllocatedSize : 0;
+    if (freedTotal > (8ull << 20) || released > 0)
+        NG_LOG("MEMGOV command caches released=%lu purged=%lu freed_mb=%.1f mtl_before_mb=%.0f mtl_after_mb=%.0f heavy=%d keep=%lu icb_live_mb=%.1f",
+               (unsigned long)released, (unsigned long)purged, (double)freedTotal / 1e6,
+               (double)mtlBefore / 1e6, (double)mtlAfter / 1e6,
+               (int)atomic_load(&g_heavyCmdCount), (unsigned long)keepLimit,
+               (double)atomic_load(&g_dbg_live_icb_bytes) / 1e6);
+}
+static void ng_trim_command_metal_cache(void) {
+    /* Completion-path trim stays on the normal cache limit; the pressure governor
+     * performs the lower-limit trim on its 500 ms cadence to avoid allocator churn. */
+    ng_command_cache_trim(NG_HEAVY_CMD_LIMIT, NO);
 }
 
 // ---------------------------------------------------------------------------
@@ -3359,6 +3492,25 @@ static void ng_latch_gpu_fault(NGDevice *dev, NSError *err, uint64_t serial, con
     const char *desc = err && err.localizedDescription ? err.localizedDescription.UTF8String : "?";
     uint64_t qe = atomic_fetch_add(&g_gpuQueueErrorCount, 1) + 1;
     if (qe <= 16) NG_LOG("QUEUEERR where=%s serial=%llu domain=%s code=%ld desc=%s count=%llu", where, (unsigned long long)serial, dom, code, desc, (unsigned long long)qe);
+    BOOL queueDomain = dom && strcmp(dom, "MTL4CommandQueueErrorDomain") == 0;
+    BOOL recoverable = queueDomain && (code == 1 /* timeout */ || (code == 3 /* out of memory */ && where && strcmp(where, "feedback") == 0));
+    if (recoverable) {
+        int streak = atomic_fetch_add(&g_gpuTimeoutStreak, 1) + 1;
+        if (streak <= 8) {
+            /* A timeout/out-of-memory feedback error under GPU working-set pressure is recoverable:
+             * reclaim caches immediately and let subsequent frames submit instead of permanently
+             * latching GPUFAULT and freezing on the last frame. Only repeated consecutive failures
+             * (8 with no successful commit in between) fall through to the fatal latch. */
+            if (streak == 1 || streak == 2 || (streak % 4) == 0)
+                NG_LOG("GPUTIMEOUT recoverable serial=%llu code=%ld where=%s streak=%d - reclaiming caches and resuming submissions",
+                       (unsigned long long)serial, code, where ? where : "?", streak);
+            ng_log_mem_snapshot("GPUTIMEOUT");
+            atomic_store(&g_forceMemReclaim, 1);
+            ng_memory_governor_tick();
+            return;
+        }
+        NG_LOG("GPUTIMEOUT streak=%d exceeded recovery limit - latching GPUFAULT", streak);
+    }
     int expected = 0;
     if (atomic_compare_exchange_strong(&g_gpuFault, &expected, 1)) {
         atomic_store(&g_gpuFaultCode, (uint64_t)code);
@@ -3372,6 +3524,7 @@ static void ng_submit_batch(NGDevice *dev, NGCommand *__unsafe_unretained *cmds,
     uint64_t _st0 = ng_now_ns();
     ng_locks_init();
     (void)outErr;
+    ng_memory_governor_tick();
     [g_ngSubmitLock lock];
     if (atomic_load(&g_gpuFault)) {
         static _Atomic int skipLogs; if (atomic_fetch_add(&skipLogs, 1) < 8) NG_LOG("GPUFAULT dropping submit batch count=%lu fences=%lu sems=%lu (fault latched)", (unsigned long)n, (unsigned long)fences.count, (unsigned long)sems.count);
@@ -3417,6 +3570,7 @@ static void ng_submit_batch(NGDevice *dev, NGCommand *__unsafe_unretained *cmds,
     __unsafe_unretained NGDevice *udev = dev;
     [opt addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
         NSError *err = fb.error;
+        if (!err) atomic_store_explicit(&g_gpuTimeoutStreak, 0, memory_order_relaxed);
         double gs = fb.GPUStartTime, ge = fb.GPUEndTime;
         if (ge > gs) atomic_fetch_add(&g_gpu_busy_ns, (uint64_t)((ge - gs) * 1e9));
         atomic_fetch_add(&g_gpu_commits, 1);
@@ -4520,8 +4674,8 @@ static int ng_exec_part1(int op, CPU *c) {
                 }
             }
             if (pn % 10 == 0) {
-                NG_LOG("DIAGALLOC arena_mb=%.0f icb_chunks=%llu icb_slots=%llu desc_bufs=%llu desc_mb=%.1f tlasaux_mb=%.1f mem_mb=%.0f mem_live_mb=%.0f mem_max_mb=%.0f img_mb=%.0f img_max_mb=%.1f img_live_mb=%.1f img_live_n=%llu img_cre=%llu img_des=%llu img_logical_mb=%.1f img_heap_mb=%.1f img_heaps=%llu img_standalone_mb=%.1f img_heap_binds=%llu img_heap_fb=%llu",
-                    (double)atomic_load(&g_dbg_arena_bytes)/1e6, (unsigned long long)atomic_load(&g_dbg_icb_chunks), (unsigned long long)atomic_load(&g_dbg_icb_cmds),
+                NG_LOG("DIAGALLOC arena_mb=%.0f icb_chunks=%llu icb_slots=%llu icb_live_mb=%.1f desc_bufs=%llu desc_mb=%.1f tlasaux_mb=%.1f mem_mb=%.0f mem_live_mb=%.0f mem_max_mb=%.0f img_mb=%.0f img_max_mb=%.1f img_live_mb=%.1f img_live_n=%llu img_cre=%llu img_des=%llu img_logical_mb=%.1f img_heap_mb=%.1f img_heaps=%llu img_standalone_mb=%.1f img_heap_binds=%llu img_heap_fb=%llu",
+                    (double)atomic_load(&g_dbg_arena_bytes)/1e6, (unsigned long long)atomic_load(&g_dbg_icb_chunks), (unsigned long long)atomic_load(&g_dbg_icb_cmds), (double)atomic_load(&g_dbg_live_icb_bytes)/1e6,
                     (unsigned long long)atomic_load(&g_dbg_desc_bufs), (double)atomic_load(&g_dbg_desc_bytes)/1e6, (double)atomic_load(&g_dbg_tlas_aux_bytes)/1e6,
                     (double)atomic_load(&g_dbg_mem_bytes)/1e6, (double)atomic_load(&g_live_mem_bytes)/1e6, (double)atomic_load(&g_dbg_mem_max)/1e6, (double)atomic_load(&g_dbg_img_bytes)/1e6, (double)atomic_load(&g_dbg_img_max)/1e6,
                     (double)(atomic_load(&g_dbg_live_img_bytes) + atomic_load(&g_dbg_live_img_heap_bytes))/1e6, (unsigned long long)atomic_load(&g_dbg_live_img_count),
@@ -6761,10 +6915,12 @@ static id<MTLIndirectCommandBuffer> ng_icb_alloc(NGCommand *cmd, uint32_t maxCou
             cmd.icbNext = 0;
             continue;
         }
-        NSUInteger cap = MAX((NSUInteger)maxCount, (NSUInteger)4096);
-        NSUInteger p2 = 4096;
-        while (p2 < cap) p2 <<= 1;
-        cap = p2;
+        // Round to 1024-command steps (minimum 1024) instead of power-of-two starting at 4096:
+        // a 5-command draw no longer pins a 4096-slot (2.8 MB) ICB chunk, and large counts no
+        // longer waste up to 2x capacity (e.g. 51,822 slots no longer forces 65,536).
+        NSUInteger cap = maxCount ? (NSUInteger)maxCount : 1;
+        cap = (cap + 1023) & ~(NSUInteger)1023;
+        if (cap < 1024) cap = 1024;
         MTLIndirectCommandBufferDescriptor *d = [MTLIndirectCommandBufferDescriptor new];
         d.commandTypes = MTLIndirectCommandTypeDrawIndexed | MTLIndirectCommandTypeDraw;
         d.inheritPipelineState = YES;
@@ -6772,7 +6928,8 @@ static id<MTLIndirectCommandBuffer> ng_icb_alloc(NGCommand *cmd, uint32_t maxCou
         id<MTLIndirectCommandBuffer> icb = [cmd.device.dev newIndirectCommandBufferWithDescriptor:d maxCommandCount:cap options:MTLResourceStorageModeShared];
         if (!icb) { NG_LOG("FATAL ICB alloc failed maxCount=%u cap=%lu", maxCount, (unsigned long)cap); abort(); }
         atomic_fetch_add(&g_dbg_icb_chunks, 1); atomic_fetch_add(&g_dbg_icb_cmds, cap);
-        NG_LOG("ICB new chunk cap=%lu maxCount=%u cmd=%p", (unsigned long)cap, maxCount, cmd);
+        atomic_fetch_add(&g_dbg_live_icb_bytes, (uint64_t)icb.allocatedSize);
+        NG_LOG("ICB new chunk cap=%lu maxCount=%u cmd=%p alloc_mb=%.2f", (unsigned long)cap, maxCount, cmd, (double)icb.allocatedSize / 1e6);
         [cmd.icbChunks addObject:icb];
         [cmd.icbCaps addObject:@(cap)];
         cmd.icbChunkIdx = cmd.icbChunks.count - 1;

@@ -1,8 +1,23 @@
-Known limitations (release candidate)
-=====================================
-- This is a prerelease release candidate, not a stable release.
+Known limitations (Beta 1)
+==========================
+- This is a prerelease beta, not a stable release.
 - Signing: the converter app and the app it produces are ad-hoc signed only. No Apple Developer ID signing or
   notarization is configured; Gatekeeper may require right-click > Open or Open Anyway on first launch.
+- GPU timeout/freeze fix: Beta 1 adds recoverable handling for Metal 4 command-queue timeout feedback under
+  working-set pressure and an earlier memory governor (idle MTL4 command-pool release, RT cache trim, ICB/arena
+  chunk re-pack) plus 1024-command ICB chunk rounding. It targets the round-7 freeze reproduced in the area
+  after m1_intro with the pause/bindings menu open (MTL4CommandQueueErrorDomain code 1 at 18.55 GB / 19.07 GB).
+  The user replay of that scenario on Beta 1 is pending confirmation. If a timeout recurs, logs will contain
+  GPUTIMEOUT, MEMGOV-CRIT and (only after 8 consecutive failed commits) GPUFAULT.
+- Controller haptics: the 8BitDo Ultimate 2 Wireless raw HID backend and the event/telemetry path have been
+  physically exercised in earlier test rounds (0 haptic errors, gamecontrollerd mean CPU ~0%). The Xbox raw HID
+  backends (Bluetooth PID report 3, USB GIP report 1, Xbox 360 wired packet) are implemented but not yet
+  physically validated; treat them as experimental. Other GameController pads use a guarded finite-pulse
+  CoreHaptics fallback with a gamecontrollerd CPU watchdog. Unsupported controllers keep working for normal
+  input. RT_HAPTICS=off is an explicit kill switch for haptics only.
+- The 8BitDo intensity-scaled hold profile (all nonzero requests drive the active channel at 100%; hold duration
+  35-600 ms scaled by requested intensity; tunable with RT_HAPTICS_8BITDO_HOLD_MIN_MS / MAX_MS / HOLD_MS) has not
+  yet received final user feel confirmation.
 - Renderer backend: Native Metal 4 is the default. The original Vulkan/KosmicKrisp path remains selectable with
   RT_GRAPHICS=kosmickrisp (or MT8_RENDERER_MODE=historical / MT8_NATIVE_GUEST=0), but the KosmicKrisp driver is not
   bundled and must be installed separately.
@@ -18,13 +33,13 @@ Known limitations (release candidate)
 - Memory/performance: the preserved checkpoint's memory-stabilization work is included (placement-heap image
   aliasing, lazy buffers/commands, bounded TLAS aux, completion-safe AS retirement). In longer gameplay streaming
   on a 24 GB M4 Pro, tracked Metal allocation reached about 11.5 GB with about 5.8k live acceleration structures
-  (~2.1 GB); this is within unified memory on the test machine but leaves limited headroom. Heavy command-cache
-  entries and a portion of Metal allocation not attributed to tracked buffers/images/acceleration structures were
-  still under investigation in the preserved snapshot.
+  (~2.1 GB); the round-7 area/pause scenario reached 18.55 GB against a 19.07 GB working set before the new
+  governor/timeout recovery. This leaves limited headroom on 24 GB machines and makes the Beta 1 pressure
+  handling important to verify in user replay.
 - Validation scope: automated launch, Steam auth/ownership, native Metal 4 rendering, ray tracing, MetalFX
-  upscaling (when selected), gameplay entry from an existing save, autosave writing and a multi-minute stability
-  sample were validated. Exhaustive full-game long soak, every level/transition, manual save-slot management and
-  every input device were not exhaustively exercised.
+  upscaling (when selected), gameplay entry from an existing save, autosave writing and multi-minute stability
+  samples were validated for the 1.0.0 rc1 base. Exhaustive full-game long soak, every level/transition, manual
+  save-slot management and every input device were not exhaustively exercised.
 - Shader generation: conversion runs a local Vulkan capture pass with the bundled MoltenVK strict Metal 4 library
   and compiles shaders with Xcode's Metal Toolchain (Xcode 26+ may require installing the MetalToolchain component).
   The historical capture library is a preserved development library and can occasionally crash during startup;

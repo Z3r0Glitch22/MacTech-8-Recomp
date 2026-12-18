@@ -1,5 +1,5 @@
-Mac Tech 8 Converter 1.0.0
-==========================
+Mac Tech 8 Converter 1.0.1 (Beta 1)
+===================================
 
 Mac Tech 8 Converter turns your legitimately owned DOOM: The Dark Ages installation (Steam build 27066359)
 into a native Apple Silicon (arm64) macOS application. It embeds the Recomp-Framework runtime, the preserved
@@ -17,8 +17,8 @@ Quick start
    - Native Metal 4 (recommended, and the converted app's default): native ARM64 Metal 4 renderer with
      hardware ray tracing and MetalFX.
    - KosmicKrisp (Vulkan fallback): the original Vulkan/KosmicKrisp path (requires the KosmicKrisp driver,
-     which is not bundled in this release candidate). The converted app itself still defaults to Native
-     Metal 4 unless launched with RT_GRAPHICS=kosmickrisp (or MT8_RENDERER_MODE=historical).
+     which is not bundled in this beta). The converted app itself still defaults to Native Metal 4 unless
+     launched with RT_GRAPHICS=kosmickrisp (or MT8_RENDERER_MODE=historical).
 5. Click Convert (or Clean Rebuild to start from scratch). The converter translates the executable and
    bink2w64.dll, prepares the native engine overrides, runs a local bootstrap pass to dump and translate the
    Steam DRM payload image from your installation, compiles the native ARM64 app, runs a local Vulkan shader
@@ -26,6 +26,10 @@ Quick start
    ssbo_writes.txt computed from the SPIR-V plus a conservative ssbo.txt fallback), and packages the app.
 6. When conversion completes, click Launch Game. The converted app is also kept at:
    ~/Library/Application Support/MacTech8/Converter/DoomTheDarkAges-Recomp/build/DOOM The Dark Ages.app
+   The generated app also contains "Mac Tech 8 Controller Diagnostics.app" under Contents/Helpers for checking
+   controller capabilities, raw IOHID/GameController detection, independent left/right motors and
+   gamecontrollerd activity. Native controller haptics are on by default; set RT_HAPTICS=off to disable them
+   while keeping controller input working.
 
 The conversion log panel shows each step and diagnostic output. Conversion can take several minutes on the
 first run; later runs reuse the generated code and object files unless Clean Rebuild is selected.

@@ -163,7 +163,7 @@ done
 if [ ! -s "$PKG_AOT/ssbo_writes.txt" ] && [ ! -s "$PKG_AOT/ssbo.txt" ]; then
     die "Guest AOT output has no SSBO write map before packaging"
 fi
-/usr/bin/make -s PYTHON="$PYTHON" package APP_FLAGS="--resource $PKG_AOT=guest-aot --version 1.0.0 --min-macos 26.0 --icon $FW/tools/studio/icon.png" \
+/usr/bin/make -s PYTHON="$PYTHON" package APP_FLAGS="--resource $PKG_AOT=guest-aot --version 1.0.1 --min-macos 26.0 --icon $FW/tools/studio/icon.png" \
     > build/logs/package.log 2>&1 || { tail -60 build/logs/package.log >&2; die "Packaging failed (see build/logs/package.log)"; }
 APP="$ROOT/build/DOOM The Dark Ages.app"
 [ -d "$APP" ] || die "Expected app bundle was not produced: $APP"
@@ -176,6 +176,12 @@ info=plistlib.load(open(p,'rb'))
 info.update(LSApplicationCategoryType='public.app-category.games', LSSupportsGameMode=False, NSHighResolutionCapable=True, LSMinimumSystemVersion='26.0')
 open(p,'wb').write(plistlib.dumps(info))
 PY
+DIAG_BUILD="$FW/win64/tools/controller_diagnostics/build.sh"
+[ -x "$DIAG_BUILD" ] || die "Controller diagnostics build script is missing: $DIAG_BUILD"
+echo "    Building bundled controller diagnostics helper..."
+"$DIAG_BUILD" "$APP/Contents/Helpers" > build/logs/controller-diagnostics.log 2>&1 \
+    || { tail -60 build/logs/controller-diagnostics.log >&2; die "Controller diagnostics helper build failed (see build/logs/controller-diagnostics.log)"; }
+[ -d "$APP/Contents/Helpers/MacTech 8 Controller Diagnostics.app" ] || die "Controller diagnostics helper was not produced"
 /usr/bin/codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || die "Ad-hoc signing failed"
 /usr/bin/codesign --verify --deep --strict "$APP" || die "Application signature verification failed."
 echo "    App bundle: $APP"
@@ -190,7 +196,9 @@ cat > build/conversion-summary.json <<EOF
   "renderer_default": "native Metal 4",
   "vulkan_fallback": "MT8_RENDERER_MODE=historical or RT_GRAPHICS=kosmickrisp",
   "python": "$PYTHON",
-  "guest_aot_manifest_sha256": "$(sha build/guest-aot/manifest.txt)"
+  "guest_aot_manifest_sha256": "$(sha build/guest-aot/manifest.txt)",
+  "controller_diagnostics": "$APP/Contents/Helpers/MacTech 8 Controller Diagnostics.app",
+  "controller_diagnostics_binary_sha256": "$(sha "$APP/Contents/Helpers/MacTech 8 Controller Diagnostics.app/Contents/MacOS/ControllerDiagnostics")"
 }
 EOF
 echo "Conversion complete: $APP"

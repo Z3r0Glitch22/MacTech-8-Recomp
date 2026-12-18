@@ -51,6 +51,29 @@ missing-SSBO-map hard failure):
 The 277 GPU selftests exercise these paths (heap buffer lifecycle, compute/texture bindings, acceleration-structure
 build/refit/copy/compact, retirement/recycle/residency teardown).
 
+## Beta 1 updates: GPU timeout recovery, memory pressure and controller haptics
+
+The Beta 1 converter (`v1.0.1-beta1`) adds the first fix for the round-7 in-game freeze: an
+`MTL4CommandQueueErrorDomain` code 1 (`MTL4CommandQueueErrorTimeout`) feedback error at 18.55 GB against the
+19.07 GB recommended working set permanently latched `GPUFAULT` and stopped submissions. The renderer now treats
+qualifying queue timeout/OOM feedback as a recoverable pressure event, forces cache reclaim and resumes
+submissions; `GPUFAULT` is latched only after 8 consecutive feedback failures with no successful commit between
+them. The memory governor acts earlier on working-set and available-memory pressure with hysteresis (ignoring a
+pre-existing system swap baseline), trims RT caches, releases older idle MTL4 command-buffer pools down to 16,
+and re-packs cached ICB/arena/temp chunks once per pressure epoch. It logs before/after Metal allocation and
+periodic `MEMGOV-CRIT` snapshots; ICB chunks round to 1024-command steps (minimum 1024) with live ICB MB
+reporting. The round-8 user replay of the failing area and pause/bindings menu is pending confirmation.
+
+Controller haptics moved off the game thread into `win64/runtime/controller_haptics.m`: raw HID output reports for
+8BitDo Ultimate 2 Wireless (physically validated; active channel 100%, independent channels, hold duration
+35-600 ms scaled by requested intensity) and Xbox controllers (Bluetooth PID report 3, USB GIP report 1, Xbox 360
+wired packet; implemented, physical validation pending), plus a guarded finite-pulse CoreHaptics fallback with a
+`gamecontrollerd` CPU watchdog for other GameController pads. `RT_HAPTICS=off` remains an explicit kill switch;
+original 16-bit left/right requests and timestamps are preserved and logged with `RT_HAPTICS_TRACE=1`. A
+`Mac Tech 8 Controller Diagnostics.app` capability viewer and independent motor test utility is built by
+`win64/tools/controller_diagnostics/build.sh` and packaged under `Contents/Helpers/` in generated apps; its CLI
+supports `--list [--json]`, `--pulse` and `--selftest`.
+
 ## Runtime selection and rollback
 
 Native Metal 4 is the default in this Mac Tech 8 version, not an optional mode:
@@ -173,7 +196,10 @@ The preserved snapshot is the Phase 0 memory-stabilization checkpoint (`8f2e1ece
 - Earlier matched tests used MetalFX Balanced 1104×690 → 1920×1200 and kept rendered FPS
   separate from display refresh rate.
 
-## Verification performed for this release candidate
+## Verification performed for the 1.0.0 release-candidate base
+
+These results cover the preserved runtime modules and rc1 conversion workflow; Beta 1 build verification and
+its pending validation items are recorded in `converter/RELEASE_NOTES.md`.
 
 - **GPU selftests:** `win64/tests/native/run_native_selftests.sh` passed (277 checks total):
   - native Metal 4 foundation: 8 checks
