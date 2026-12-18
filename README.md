@@ -1,66 +1,31 @@
-# Recomp-Framework
+# Mac Tech 8
 
-Recomp-Framework turns games made for other platforms into native apps for Apple Silicon Macs.
+Experimental native Apple Silicon porting research for **DOOM: The Dark Ages (id Tech 8)**, building on NightSightProductions' Recomp-Framework.
 
-It reads a game's executable and translates its machine code, ahead of time, into C, then compiles that for arm64
-and links it with a runtime that provides the system the game was written for. The result is an ordinary Mac app:
-no emulator, no Rosetta and no Wine while it runs. Players bring their own copy of the game, which supplies the data.
+## Project goals
 
-It can recompile:
+- Native ARM64 execution on macOS through ahead-of-time recompilation.
+- A native Metal 4 rendering path, including hardware-accelerated ray tracing.
+- Improved CPU submission efficiency, shader translation and resource management.
+- A reproducible path toward playable performance on Apple Silicon.
 
-- **64-bit Windows games**, with Vulkan, OpenGL or Direct3D 11 graphics
-- **32-bit Windows games**, with Direct3D 9
-- **32-bit Intel Mac games** (2006–2019), which stopped running when macOS dropped 32-bit apps
+## Development status
 
-macOS on Apple Silicon is the supported platform. **Windows, Linux and iOS are experimental**: a 64-bit Windows game
-can be built as an iOS app, and Recomp Studio runs on Windows and Linux, but the games' runtimes don't run on Windows
-or Linux yet.
+This branch is an experimental development branch, not a finished game port. The `mactech8-native-50fps` branch name identifies a performance-oriented development track; it is not a verified end-to-end gameplay benchmark. Native Steam executable validation remains an unresolved integration issue. No public release or installation procedure is claimed here.
 
-## Games built on it
+The primary development target is Apple Silicon macOS. Players must supply their own legally obtained game files. This is an independent, unofficial project and is not affiliated with id Software, Bethesda or Valve.
 
-DOOM, DOOM Eternal, the Wolfenstein games, Resident Evil HD Remaster, Silent Hill 2 and more: see
-[our list of recomps and ports](https://docs.google.com/document/d/1T5h23svjohl8Kbk38woHjOOD4cAT2F2aFOGR7zff6Y4/edit?usp=sharing),
-with what's in progress and planned.
+## Upstream framework
 
-## Getting started
+This project builds on [NightSightProductions/Recomp-Framework](https://github.com/NightSightProductions/Recomp-Framework), an ahead-of-time recompilation framework for bringing games to Apple Silicon. Its original documentation remains useful for understanding the inherited tooling:
 
-You need an Apple Silicon Mac, Apple's Command Line Tools (`xcode-select --install`) and git. Then:
+- [Getting started](docs/getting-started.md)
+- [SDK documentation](docs/sdk.md)
+- [Architecture](docs/how-it-works.md)
+- [Diagnostics](docs/diagnostics.md)
+- [Steam integration](docs/steam-play.md)
 
-```
-git clone https://github.com/NightSightProductions/Recomp-Framework.git
-Recomp-Framework/tools/recomp.py install      # adds a `recomp` command
-recomp new MyGame-Recomp --game "/path/to/MyGame.exe"
-cd MyGame-Recomp
-recomp build
-```
-
-`recomp new` reads the game's executable and sets up a project for it. From there, the
-[getting started guide](docs/getting-started.md) walks through porting it, from the first build to shipping it.
-
-**Recomp Studio** does the same in one window: your projects, builds, logs and traces, with the game playing inside
-it. Run `recomp studio`, or download it from the
-[Releases](https://github.com/NightSightProductions/Recomp-Framework/releases) page (macOS; Windows and Linux are
-experimental).
-
-## Learn more
-
-- [Getting started](docs/getting-started.md): porting a game with the SDK
-- [The SDK and Recomp Studio](docs/sdk.md): every `recomp` command
-- [How it works](docs/how-it-works.md): the translators, the runtimes and the repository's layout
-- [Porting by hand](docs/porting-by-hand.md): a project without the SDK, and a game's settings
-- [32-bit Windows games](docs/win32.md): the win32 target's build variables, opt-in behaviours and renderer settings
-- [Diagnostics](docs/diagnostics.md): debugging a port, and checking that a change breaks no game
-- [Steam Play](docs/steam-play.md): starting a port from the game's own Steam entry
-- [iOS](docs/ios.md) (experimental) and [Recomp Launcher](docs/recomp-launcher.md)
-- [Contributing](CONTRIBUTING.md)
-
-## Community
-
-- **[Discord](https://discord.com/invite/GKacpbpyQb)**: questions, discussion and what we're working on
-- [GitHub issues](https://github.com/NightSightProductions/Recomp-Framework/issues): bugs and feature requests
-- Want to join the team? [Apply here](https://forms.gle/2UDAjXxsnvd3gDVaA)
-- Support our work on [Patreon](https://www.patreon.com/NightSightFunding) or
-  [Ko-fi](https://ko-fi.com/nightsightproductions)
+These upstream guides are not a verified installation guide for Mac Tech 8.
 
 ## Thanks
 
