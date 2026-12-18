@@ -1847,7 +1847,8 @@ static void ng_command_cache_trim(NSUInteger keepLimit, BOOL purgeIdleChunks) {
     }
     pthread_mutex_unlock(&g_heavyCmdLock);
     uint64_t mtlAfter = g_mtl_device ? g_mtl_device.currentAllocatedSize : 0;
-    if (freedTotal > (8ull << 20) || released > 0)
+    BOOL pressureTrim = atomic_load_explicit(&g_memGovCritical, memory_order_relaxed) != 0 || keepLimit < NG_HEAVY_CMD_LIMIT;
+    if (freedTotal > (8ull << 20) || (released > 0 && pressureTrim))
         NG_LOG("MEMGOV command caches released=%lu purged=%lu freed_mb=%.1f mtl_before_mb=%.0f mtl_after_mb=%.0f heavy=%d keep=%lu icb_live_mb=%.1f",
                (unsigned long)released, (unsigned long)purged, (double)freedTotal / 1e6,
                (double)mtlBefore / 1e6, (double)mtlAfter / 1e6,
