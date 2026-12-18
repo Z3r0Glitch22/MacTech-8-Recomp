@@ -13,7 +13,7 @@ Experimental native Apple Silicon porting research for **DOOM: The Dark Ages (id
 
 ## Development status
 
-This branch is an experimental development branch, not a finished game port. The `mactech8-native-50fps` branch name identifies a performance-oriented development track; it is not a verified end-to-end gameplay benchmark. Native Steam executable validation remains an unresolved integration issue. No public release or installation procedure is claimed here.
+This branch is an experimental development branch, not a finished game port. The `mactech8-native-50fps` branch name identifies a performance-oriented development track; it is not a verified end-to-end gameplay benchmark. Native ARM64 Steam integration, including account authentication, game ownership verification and executable validation, is reported complete in the current development build. No public release or installation procedure is claimed here.
 
 The primary development target is Apple Silicon macOS. Players must supply their own legally obtained game files. This is an independent, unofficial project and is not affiliated with id Software, Bethesda or Valve.
 
