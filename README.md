@@ -24,9 +24,9 @@ Developer-reported results on an Apple M4 Pro with 24 GB unified memory:
 
 Results vary by scene, settings and build. These are development measurements, not independent full-game benchmarks. The target is sustained 60 rendered FPS; experimental runs that skip required acceleration-structure updates are excluded.
 
-## Status and roadmap
+## Public beta and roadmap
 
-Playable development build; public beta packaging is in progress.
+**Public beta is now available!** Download the latest release from [GitHub Releases](https://github.com/Z3r0Glitch22/MacTech-8-Recomp/releases). This is an experimental, playable build; performance and compatibility may vary.
 
 - Further performance and stability improvements.
 - HDR, variable-rate shading and native MetalFX frame generation.
