@@ -32,7 +32,7 @@ Playable development build; public beta packaging is in progress.
 - HDR, variable-rate shading and native MetalFX frame generation.
 - Enhanced controller and Force Touch trackpad haptics.
 
-Requires an Apple Silicon Mac and a legitimately owned copy of the game. Broader hardware compatibility is not yet established. This is an unofficial project, unaffiliated with id Software, Bethesda or Valve.
+Requires an Apple Silicon Mac, a legitimately owned Steam copy of the game, and [NotProton](https://github.com/NotProtonNot/NotProton) for the current Steam integration. NotProton is a required dependency, not an optional compatibility layer. Broader hardware compatibility is not yet established. This is an unofficial project, unaffiliated with id Software, Bethesda or Valve.
 
 [Releases](https://github.com/Z3r0Glitch22/MacTech-8-Recomp/releases) · [Issues](https://github.com/Z3r0Glitch22/MacTech-8-Recomp/issues)
 
