@@ -569,14 +569,25 @@ static int peek(uint64_t msg_ptr, uint64_t hwnd_filter, uint32_t min_msg, uint32
     pthread_mutex_unlock(&queues_mutex);
     return 0;
 }
+static int low_latency_input(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("MT8_LOW_LATENCY");
+        if (!v || !*v)
+            v = getenv("MT8_REFLEX");
+        on = (v && *v && strcmp(v, "0") && strcmp(v, "off") && strcmp(v, "false")) ? 1 : 0;
+    }
+    return on;
+}
 static void wait_input(void) {
+    int low_latency = low_latency_input();
     if (cocoa_is_main_thread() && cocoa_active()) {
-        cocoa_pump(10);
+        cocoa_pump(low_latency ? 1 : 10);
         return;
     }
     struct timespec until;
     clock_gettime(CLOCK_REALTIME, &until);
-    until.tv_nsec += 10000000;
+    until.tv_nsec += low_latency ? 1000000 : 10000000;
     if (until.tv_nsec >= 1000000000) {
         until.tv_sec++;
         until.tv_nsec -= 1000000000;
@@ -706,7 +717,9 @@ void I_user32_dll_CallWindowProcW(CPU *c) {
 }
 
 // messages from AppKit (main thread, inside cocoa_pump)
+extern void mt8_native_guest_note_input_event(void);
 void win_from_cocoa(uint64_t hwnd, uint32_t msg, uint64_t wparam, uint64_t lparam) {
+    mt8_native_guest_note_input_event();
     if (!hwnd) {   // application-wide: every top-level window
         for (int i = 0; i < MAX_WINDOWS; i++)
             if (wins[i] && toplevel(wins[i]))
@@ -2310,6 +2323,7 @@ void win_set_key(int vk, int down) {
 }
 
 void win_key_from_cocoa(uint64_t hwnd, uint16_t mac_keycode, int down, int repeat, const uint16_t *chars, int nchars) {
+    mt8_native_guest_note_input_event();
     Win *win = win_get(hwnd);
     if (!win)
         return;
@@ -2873,7 +2887,7 @@ static void *input_script(void *arg) {
         rt_log("[input] %s\n", what);
         uint16_t ch = mac == 0x24 ? '\r' : mac == 0x35 ? 27 : 0;
         win_key_from_cocoa(hwnd, (uint16_t)mac, 1, 0, &ch, ch ? 1 : 0);
-        usleep(60000);
+        usleep(110000); /* hold long enough for menus slower than 20 fps to sample the tap */
         win_key_from_cocoa(hwnd, (uint16_t)mac, 0, 0, NULL, 0);
     }
     free(script);

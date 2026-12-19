@@ -5,7 +5,8 @@
 // each distinct left/right command with its timestamp, and picks a backend per controller:
 //
 //   - Raw HID output reports for controllers whose public GameController/CoreHaptics view does
-//     not expose working force feedback (8BitDo Ultimate 2 Wireless, Xbox Bluetooth / USB).
+//     not expose working force feedback (8BitDo Ultimate 2 Wireless, Xbox Bluetooth / USB / 360,
+//     Sony DualSense and DualShock 4 over USB or Bluetooth).
 //   - GameController + CoreHaptics fallback for controllers that expose GCDeviceHaptics but do
 //     not have a raw HID protocol here, guarded by a gamecontrollerd CPU watchdog.
 //   - Input-only (backend UNSUPPORTED / NONE) never disables GameController input.
@@ -37,6 +38,8 @@ typedef NS_ENUM(int, MT8CHBackend) {
     MT8CH_BACKEND_HID_XBOX_USB = 4,  // Xbox One/Series over USB, GIP rumble via output report 1
     MT8CH_BACKEND_HID_XBOX360 = 5,   // Xbox 360 wired HID rumble packet
     MT8CH_BACKEND_COREHAPTICS = 6,   // GameController/CoreHaptics fallback
+    MT8CH_BACKEND_HID_DUALSENSE = 7, // Sony DualSense / DualSense Edge raw HID effects reports (USB 0x02 / BT 0x31)
+    MT8CH_BACKEND_HID_DS4 = 8,       // Sony DualShock 4 raw HID effects reports (USB 0x05 / BT 0x11)
 };
 
 // Human-readable log line ending in '\n' is passed to this callback. It may be called from the

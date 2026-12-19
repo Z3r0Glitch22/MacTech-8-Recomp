@@ -27,6 +27,7 @@ enum {
     NP_KIND_SURFACE = 2,
     NP_KIND_SWAPCHAIN = 3,
     NP_KIND_TEMPORAL = 4,
+    NP_KIND_INTERP = 5,
 };
 
 @class MT8NPOContext;
@@ -136,6 +137,20 @@ enum {
 @end
 @implementation MT8NPOTemporal
 @end
+
+@interface MT8NPOInterp : MT8NPOBase
+@property (nonatomic, strong) id<MTL4FXFrameInterpolator> interp;
+@property (nonatomic) MT8NPInterpInfo info;
+@property (nonatomic, copy) NSString *label;
+@property (nonatomic) uint32_t frameCount;
+@property (nonatomic) uint32_t resetCount;
+@property (nonatomic) BOOL frameSet;
+@property (nonatomic) BOOL pendingReset;
+@end
+@implementation MT8NPOInterp
+@end
+
+static void np_destroy_interp_internal(MT8NPOInterp *fi);
 
 /* ------------------------------------------------------------------------- */
 /* Global registry                                                            */
@@ -473,6 +488,7 @@ void mt8np_context_destroy(MT8NPContext handle) {
         @synchronized (ctx) { objs = [ctx.objects allObjects]; }
         for (MT8NPOBase *o in objs) {
             if (o.kind == NP_KIND_TEMPORAL) np_destroy_temporal_internal((MT8NPOTemporal *)o, NO);
+            else if (o.kind == NP_KIND_INTERP) np_destroy_interp_internal((MT8NPOInterp *)o);
             else if (o.kind == NP_KIND_SWAPCHAIN) np_destroy_swapchain_internal((MT8NPOSwapchain *)o, NO);
             else if (o.kind == NP_KIND_SURFACE) np_destroy_surface_internal((MT8NPOSurface *)o, NO);
         }
@@ -1687,4 +1703,290 @@ int mt8np_temporal_encode_frame(MT8NPTemporalScaler handle, void *bridged_mtl4_c
     int rc = mt8np_temporal_set_frame(handle, frame, err, err_cap);
     if (rc != MT8NP_OK) return rc;
     return mt8np_temporal_encode(handle, bridged_mtl4_command_buffer, err, err_cap);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Frame interpolation (MTL4FXFrameInterpolator)                              */
+/* ------------------------------------------------------------------------- */
+static void np_destroy_interp_internal(MT8NPOInterp *fi) {
+    if (!fi) return;
+    np_unregister(fi);
+    MT8NPOContext *ctx = fi.ctx;
+    if (ctx) {
+        @synchronized (ctx) { [ctx.objects removeObject:fi]; }
+    }
+    fi.interp = nil;
+}
+
+int mt8np_metalfx_interp_available(MT8NPContext handle, uint32_t *out_interp3, uint32_t *out_interp4) {
+    np_registry_init();
+    MT8NPOContext *ctx = np_ctx_from_handle(handle, NULL, 0, "mt8np_metalfx_interp_available");
+    if (!ctx) return MT8NP_ERR_STATE;
+    id<MTLDevice> dev = ctx.device;
+    uint32_t a = 0, b = 0;
+    @try {
+        a = [MTLFXFrameInterpolatorDescriptor supportsDevice:dev] ? 1u : 0u;
+        b = [MTLFXFrameInterpolatorDescriptor supportsMetal4FX:dev] ? 1u : 0u;
+    } @catch (NSException *ex) { (void)ex; }
+    if (out_interp3) *out_interp3 = a;
+    if (out_interp4) *out_interp4 = b;
+    return MT8NP_OK;
+}
+
+static int np_interp_build(MT8NPOContext *ctx, const MT8NPInterpDesc *desc,
+                           id<MTL4FXFrameInterpolator> __strong *outInterp, MT8NPInterpInfo *outInfo,
+                           char *err, size_t err_cap) {
+    if (!desc) return np_fail(err, err_cap, MT8NP_ERR_INVALID, "interpolation descriptor is NULL");
+    if (desc->struct_size && desc->struct_size != sizeof(MT8NPInterpDesc))
+        return np_fail(err, err_cap, MT8NP_ERR_INVALID, "interpolation descriptor struct_size mismatch (%u != %zu)",
+                       desc->struct_size, sizeof(MT8NPInterpDesc));
+    if (desc->flags != 0) return np_fail(err, err_cap, MT8NP_ERR_INVALID, "interpolation descriptor flags must be 0 (reserved)");
+    if (desc->reserved0 != 0) return np_fail(err, err_cap, MT8NP_ERR_INVALID, "interpolation descriptor reserved0 must be 0");
+    if (!desc->input_width || !desc->input_height || !desc->output_width || !desc->output_height)
+        return np_fail(err, err_cap, MT8NP_ERR_INVALID, "interpolation sizes must be non-zero");
+    if (desc->input_width > 16384 || desc->input_height > 16384 || desc->output_width > 16384 || desc->output_height > 16384)
+        return np_fail(err, err_cap, MT8NP_ERR_INVALID, "interpolation sizes exceed 16384");
+    MTLPixelFormat colorPf = np_pixfmt(desc->color_format);
+    MTLPixelFormat outputPf = np_pixfmt(desc->output_format);
+    MTLPixelFormat depthPf = np_pixfmt(desc->depth_format);
+    MTLPixelFormat motionPf = np_pixfmt(desc->motion_format);
+    MTLPixelFormat uiPf = np_pixfmt(desc->ui_format ? desc->ui_format : desc->output_format);
+    if (colorPf == MTLPixelFormatInvalid || outputPf == MTLPixelFormatInvalid || depthPf == MTLPixelFormatInvalid ||
+        motionPf == MTLPixelFormatInvalid || uiPf == MTLPixelFormatInvalid)
+        return np_fail(err, err_cap, MT8NP_ERR_UNSUPPORTED,
+                       "interpolation formats invalid: color=%u output=%u depth=%u motion=%u ui=%u",
+                       desc->color_format, desc->output_format, desc->depth_format, desc->motion_format,
+                       desc->ui_format ? desc->ui_format : desc->output_format);
+    id<MTLDevice> dev = ctx.device;
+    if (![MTLFXFrameInterpolatorDescriptor supportsMetal4FX:dev])
+        return np_fail(err, err_cap, MT8NP_ERR_UNSUPPORTED,
+                       "MetalFX frame interpolation (Metal 4) is not supported on device '%s'", np_ns(dev.name, "?"));
+    if (!ctx.compiler) {
+        NSError *ce = nil;
+        MTL4CompilerDescriptor *cd = [MTL4CompilerDescriptor new];
+        id<MTL4Compiler> comp = nil;
+        @try { comp = [dev newCompilerWithDescriptor:cd error:&ce]; } @catch (NSException *ex) { (void)ex; comp = nil; }
+        if (!comp)
+            return np_fail(err, err_cap, MT8NP_ERR_METAL, "MTL4Compiler unavailable: %s", np_ns(ce.localizedDescription, "error"));
+        ctx.compiler = comp;
+    }
+    MTLFXFrameInterpolatorDescriptor *d = [MTLFXFrameInterpolatorDescriptor new];
+    d.colorTextureFormat = colorPf;
+    d.outputTextureFormat = outputPf;
+    d.depthTextureFormat = depthPf;
+    d.motionTextureFormat = motionPf;
+    d.uiTextureFormat = uiPf;
+    d.inputWidth = desc->input_width;
+    d.inputHeight = desc->input_height;
+    d.outputWidth = desc->output_width;
+    d.outputHeight = desc->output_height;
+    id<MTL4FXFrameInterpolator> interp = nil;
+    @try {
+        interp = [d newFrameInterpolatorWithDevice:dev compiler:ctx.compiler];
+    } @catch (NSException *ex) {
+        return np_fail(err, err_cap, MT8NP_ERR_METAL, "newFrameInterpolatorWithDevice:compiler: raised: %s",
+                       np_ns(ex.reason, "exception"));
+    }
+    if (!interp)
+        return np_fail(err, err_cap, MT8NP_ERR_METAL,
+                       "MetalFX frame interpolator creation failed for %ux%u -> %ux%u (color=0x%x output=0x%x depth=0x%x motion=0x%x ui=0x%x)",
+                       desc->input_width, desc->input_height, desc->output_width, desc->output_height,
+                       (unsigned)colorPf, (unsigned)outputPf, (unsigned)depthPf, (unsigned)motionPf, (unsigned)uiPf);
+    memset(outInfo, 0, sizeof(*outInfo));
+    outInfo->struct_size = (uint32_t)sizeof(*outInfo);
+    outInfo->native_metal4fx = 1;
+    outInfo->color_format = desc->color_format;
+    outInfo->output_format = desc->output_format;
+    outInfo->depth_format = desc->depth_format;
+    outInfo->motion_format = desc->motion_format;
+    outInfo->ui_format = desc->ui_format ? desc->ui_format : desc->output_format;
+    outInfo->input_width = (uint32_t)interp.inputWidth;
+    outInfo->input_height = (uint32_t)interp.inputHeight;
+    outInfo->output_width = (uint32_t)interp.outputWidth;
+    outInfo->output_height = (uint32_t)interp.outputHeight;
+    @try {
+        outInfo->color_texture_usage = (uint32_t)interp.colorTextureUsage;
+        outInfo->prev_color_texture_usage = (uint32_t)interp.colorTextureUsage;
+        outInfo->depth_texture_usage = (uint32_t)interp.depthTextureUsage;
+        outInfo->motion_texture_usage = (uint32_t)interp.motionTextureUsage;
+        outInfo->output_texture_usage = (uint32_t)interp.outputTextureUsage;
+        outInfo->ui_texture_usage = (uint32_t)interp.uiTextureUsage;
+    } @catch (NSException *ex) { (void)ex; }
+    snprintf(outInfo->label, sizeof(outInfo->label), "%s", (desc->label && *desc->label) ? desc->label : "metalfx-interp");
+    outInfo->has_frame = 0;
+    *outInterp = interp;
+    return MT8NP_OK;
+}
+
+int mt8np_interp_create(MT8NPContext handle, const MT8NPInterpDesc *desc,
+                        MT8NPFrameInterpolator *out, char *err, size_t err_cap) {
+    np_registry_init();
+    if (out) *out = NULL;
+    if (!out) return np_fail(err, err_cap, MT8NP_ERR_INVALID, "mt8np_interp_create: out is NULL");
+    MT8NPOContext *ctx = np_ctx_from_handle(handle, err, err_cap, "mt8np_interp_create");
+    if (!ctx) return MT8NP_ERR_STATE;
+    @autoreleasepool {
+        id<MTL4FXFrameInterpolator> interp = nil;
+        MT8NPInterpInfo info;
+        memset(&info, 0, sizeof(info));
+        int rc = np_interp_build(ctx, desc, &interp, &info, err, err_cap);
+        if (rc != MT8NP_OK) return rc;
+        MT8NPOInterp *fi = [MT8NPOInterp new];
+        fi.interp = interp;
+        fi.info = info;
+        fi.label = [NSString stringWithUTF8String:info.label];
+        fi.frameCount = 0;
+        fi.resetCount = 0;
+        fi.frameSet = NO;
+        fi.pendingReset = NO;
+        uint64_t gen = np_next_gen(ctx);
+        @synchronized (ctx) {
+            fi.ctx = ctx;
+            [ctx.objects addObject:fi];
+        }
+        np_registry_add(fi, NP_KIND_INTERP, gen);
+        *out = (__bridge_retained void *)fi;
+        return MT8NP_OK;
+    }
+}
+
+void mt8np_interp_destroy(MT8NPFrameInterpolator handle) {
+    np_registry_init();
+    if (!handle) return;
+    MT8NPOInterp *fi = (MT8NPOInterp *)np_lookup(handle, NP_KIND_INTERP);
+    if (!fi) return;
+    np_destroy_interp_internal(fi);
+    void *raw = handle;
+    MT8NPOInterp *tmp = (__bridge_transfer MT8NPOInterp *)raw;
+    (void)tmp;
+}
+
+int mt8np_interp_query(MT8NPFrameInterpolator handle, MT8NPInterpInfo *out) {
+    if (!out) return MT8NP_ERR_INVALID;
+    np_registry_init();
+    MT8NPOInterp *fi = (MT8NPOInterp *)np_lookup(handle, NP_KIND_INTERP);
+    if (!fi) return MT8NP_ERR_STATE;
+    *out = fi.info;
+    out->struct_size = (uint32_t)sizeof(*out);
+    out->frame_count = fi.frameCount;
+    out->reset_count = fi.resetCount;
+    out->has_frame = fi.frameSet ? 1u : 0u;
+    return MT8NP_OK;
+}
+
+static MT8NPOInterp *np_interp_from_handle(MT8NPFrameInterpolator handle, char *err, size_t cap, const char *who) {
+    np_registry_init();
+    if (!handle) {
+        np_fail(err, cap, MT8NP_ERR_INVALID, "%s: MT8NPFrameInterpolator handle is NULL", who);
+        return nil;
+    }
+    MT8NPOInterp *fi = (MT8NPOInterp *)np_lookup(handle, NP_KIND_INTERP);
+    if (!fi) {
+        np_fail(err, cap, MT8NP_ERR_STATE, "%s: invalid or destroyed MT8NPFrameInterpolator handle", who);
+        return nil;
+    }
+    return fi;
+}
+
+int mt8np_interp_set_frame(MT8NPFrameInterpolator handle, const MT8NPInterpFrame *frame,
+                           char *err, size_t err_cap) {
+    MT8NPOInterp *fi = np_interp_from_handle(handle, err, err_cap, "mt8np_interp_set_frame");
+    if (!fi) return MT8NP_ERR_STATE;
+    if (!frame) return np_fail(err, err_cap, MT8NP_ERR_INVALID, "interpolation frame is NULL");
+    if (frame->struct_size && frame->struct_size != sizeof(MT8NPInterpFrame))
+        return np_fail(err, err_cap, MT8NP_ERR_INVALID, "interpolation frame struct_size mismatch (%u != %zu)",
+                       frame->struct_size, sizeof(MT8NPInterpFrame));
+    const uint32_t known = MT8NP_INTERP_FRAME_FLAG_RESET | MT8NP_INTERP_FRAME_FLAG_DEPTH_REVERSED |
+                           MT8NP_INTERP_FRAME_FLAG_UI_COMPOSITED;
+    if (frame->flags & ~known)
+        return np_fail(err, err_cap, MT8NP_ERR_INVALID, "interpolation frame has unknown flags 0x%x", frame->flags & ~known);
+    if (frame->reserved0 != 0) return np_fail(err, err_cap, MT8NP_ERR_INVALID, "interpolation frame reserved0 must be 0");
+    if (!np_is_mtl_texture(frame->prev_color_texture) || !np_is_mtl_texture(frame->color_texture) ||
+        !np_is_mtl_texture(frame->depth_texture) || !np_is_mtl_texture(frame->motion_texture) ||
+        !np_is_mtl_texture(frame->output_texture))
+        return np_fail(err, err_cap, MT8NP_ERR_INVALID, "interpolation frame requires prevColor, color, depth, motion and output MTLTexture objects");
+    if (frame->ui_texture && !np_is_mtl_texture(frame->ui_texture))
+        return np_fail(err, err_cap, MT8NP_ERR_INVALID, "interpolation frame ui_texture is not an MTLTexture");
+    id<MTLTexture> outTex = (__bridge id<MTLTexture>)frame->output_texture;
+    if (outTex.storageMode != MTLStorageModePrivate)
+        return np_fail(err, err_cap, MT8NP_ERR_INVALID,
+                       "interpolation output_texture must use MTLStorageModePrivate (got storageMode=%lu)",
+                       (unsigned long)outTex.storageMode);
+    id<MTL4FXFrameInterpolator> s = fi.interp;
+    if (!s) return np_fail(err, err_cap, MT8NP_ERR_STATE, "frame interpolator has no native MetalFX object");
+    @try {
+        s.prevColorTexture = (__bridge id<MTLTexture>)frame->prev_color_texture;
+        s.colorTexture = (__bridge id<MTLTexture>)frame->color_texture;
+        s.depthTexture = (__bridge id<MTLTexture>)frame->depth_texture;
+        s.motionTexture = (__bridge id<MTLTexture>)frame->motion_texture;
+        s.outputTexture = outTex;
+        s.uiTexture = frame->ui_texture ? (__bridge id<MTLTexture>)frame->ui_texture : nil;
+        s.deltaTime = frame->delta_time > 0.0f ? frame->delta_time : (1.0f / 60.0f);
+        s.nearPlane = frame->near_plane > 0.0f ? frame->near_plane : 0.1f;
+        s.farPlane = frame->far_plane > frame->near_plane ? frame->far_plane : 1000.0f;
+        s.fieldOfView = frame->field_of_view > 1.0f ? frame->field_of_view : 90.0f;
+        s.aspectRatio = frame->aspect_ratio > 0.0f ? frame->aspect_ratio : 1.0f;
+        float msx = frame->motion_vector_scale_x, msy = frame->motion_vector_scale_y;
+        if (msx == 0.0f && msy == 0.0f) { msx = 1.0f; msy = 1.0f; }
+        s.motionVectorScaleX = msx;
+        s.motionVectorScaleY = msy;
+        s.jitterOffsetX = frame->jitter_offset_x;
+        s.jitterOffsetY = frame->jitter_offset_y;
+        BOOL reset = (frame->flags & MT8NP_INTERP_FRAME_FLAG_RESET) != 0;
+        s.shouldResetHistory = reset;
+        s.depthReversed = (frame->flags & MT8NP_INTERP_FRAME_FLAG_DEPTH_REVERSED) != 0;
+        s.uiTextureComposited = (frame->flags & MT8NP_INTERP_FRAME_FLAG_UI_COMPOSITED) != 0;
+        fi.frameSet = YES;
+        fi.pendingReset = reset;
+        MT8NPInterpInfo inf = fi.info;
+        inf.has_frame = 1;
+        fi.info = inf;
+    } @catch (NSException *ex) {
+        return np_fail(err, err_cap, MT8NP_ERR_METAL, "MetalFX interpolation property assignment raised: %s",
+                       np_ns(ex.reason, "exception"));
+    }
+    return MT8NP_OK;
+}
+
+int mt8np_interp_encode(MT8NPFrameInterpolator handle, void *bridged_mtl4_command_buffer,
+                        char *err, size_t err_cap) {
+    MT8NPOInterp *fi = np_interp_from_handle(handle, err, err_cap, "mt8np_interp_encode");
+    if (!fi) return MT8NP_ERR_STATE;
+    if (!bridged_mtl4_command_buffer)
+        return np_fail(err, err_cap, MT8NP_ERR_INVALID, "bridged_mtl4_command_buffer is NULL");
+    id cbo = (__bridge id)bridged_mtl4_command_buffer;
+    if (![cbo conformsToProtocol:@protocol(MTL4CommandBuffer)])
+        return np_fail(err, err_cap, MT8NP_ERR_INVALID, "bridged_mtl4_command_buffer is not an id<MTL4CommandBuffer>");
+    if (!fi.frameSet)
+        return np_fail(err, err_cap, MT8NP_ERR_STATE, "call mt8np_interp_set_frame before mt8np_interp_encode");
+    id<MTL4FXFrameInterpolator> s = fi.interp;
+    if (!s) return np_fail(err, err_cap, MT8NP_ERR_STATE, "frame interpolator has no native MetalFX object");
+    @try {
+        [s encodeToCommandBuffer:(__bridge id<MTL4CommandBuffer>)bridged_mtl4_command_buffer];
+    } @catch (NSException *ex) {
+        return np_fail(err, err_cap, MT8NP_ERR_METAL, "MetalFX interpolation encodeToCommandBuffer raised: %s",
+                       np_ns(ex.reason, "exception"));
+    }
+    fi.frameCount++;
+    if (fi.pendingReset) {
+        fi.resetCount++;
+        fi.pendingReset = NO;
+    }
+    MT8NPInterpInfo inf = fi.info;
+    inf.frame_count = fi.frameCount;
+    inf.reset_count = fi.resetCount;
+    fi.info = inf;
+    return MT8NP_OK;
+}
+
+int mt8np_interp_encode_frame(MT8NPFrameInterpolator handle, void *bridged_mtl4_command_buffer,
+                              const MT8NPInterpFrame *frame, char *err, size_t err_cap) {
+    int rc = mt8np_interp_set_frame(handle, frame, err, err_cap);
+    if (rc != MT8NP_OK) return rc;
+    return mt8np_interp_encode(handle, bridged_mtl4_command_buffer, err, err_cap);
+}
+
+void *mt8np_interp_native_interpolator(MT8NPFrameInterpolator handle) {
+    MT8NPOInterp *fi = np_interp_from_handle(handle, NULL, 0, "mt8np_interp_native_interpolator");
+    return (fi && fi.interp) ? (__bridge void *)fi.interp : NULL;
 }

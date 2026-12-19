@@ -9,6 +9,7 @@
 #include "rt.h"
 
 void win_from_cocoa(uint64_t h, uint32_t msg, uint64_t wp, uint64_t lp);   // window.c: post to a window's queue
+extern void mt8_native_guest_note_input_event(void);
 uint64_t win_focus(void);   // window.c: the focused window
 void rt_hid_mouse_start(void);   // hidmouse.m: raw counts from IOHID
 
@@ -304,6 +305,7 @@ void rt_raw_mouse_counts(int dx, int dy) {
 void rt_raw_mouse_move(int dx, int dy) {
     if (!dx && !dy)
         return;
+    mt8_native_guest_note_input_event();
     if (now_ns() - last_counts_ns < COUNTS_RECENT_NS)
         return;   // a counting mouse is moving: it is the source
     motion(dx, dy);
@@ -315,11 +317,13 @@ int rt_raw_mouse_registered(void) {
 
 // usButtonData = the wheel delta
 void rt_raw_mouse_wheel(int dz) {
+    mt8_native_guest_note_input_event();
     send_mouse(RI_MOUSE_WHEEL, (int16_t)dz, 0, 0);
 }
 
 // button: 0 left, 1 right, 2 middle, 3 button 4, 4 button 5 (DirectInput's order)
 void rt_raw_mouse_button(int button, int down) {
+    mt8_native_guest_note_input_event();
     // each button's RI_MOUSE_*_UP flag is twice its *_DOWN flag
     static const uint16_t down_flags[5] = { RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN,
                                             RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_BUTTON_4_DOWN,
@@ -331,6 +335,7 @@ void rt_raw_mouse_button(int button, int down) {
 
 // keyboard: set-1 scancode, E0 prefix, Windows virtual key
 void rt_raw_key(uint32_t scan, int ext, uint32_t vk, int down) {
+    mt8_native_guest_note_input_event();
     uint8_t raw_keyboard[RAWINPUT_DATA_SIZE] = { 0 };
     uint16_t make_code = (uint16_t)scan;
     uint16_t flags = (uint16_t)((down ? 0 : RI_KEY_BREAK) | (ext ? RI_KEY_E0 : 0));

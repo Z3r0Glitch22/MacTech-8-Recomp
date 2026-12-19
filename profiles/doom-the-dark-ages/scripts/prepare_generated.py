@@ -12,6 +12,8 @@ from pathlib import Path
 
 HUB_FUNCS = ["F_140b68ad0", "F_140b69390", "F_140b69c80", "F_140b6a500", "F_140b6df30"]
 FAST_FUNCS = ["F_14217fe50", "F_14217eb10", "F_1424b8270", "F_140c088e0"]
+# Mac Tech 8 native expansion: localized-text resolver + upscaler dropdown filter overrides.
+LOCALE_FUNCS = ["F_1421d7060", "F_141f796b0", "F_140c4c3e0", "F_142801ec0", "F_141f700d0", "F_140bff6a0", "F_140b18b00", "F_141d4bab0"]
 
 
 def main():
@@ -22,7 +24,7 @@ def main():
     files = sorted(gen_dir.glob("code_*.c"))
     if not files:
         raise SystemExit("no generated code_*.c files in %s; run `make gen` first" % gen_dir)
-    targets = HUB_FUNCS + FAST_FUNCS
+    targets = HUB_FUNCS + FAST_FUNCS + LOCALE_FUNCS
     found = {}
     for path in files:
         text = path.read_text()

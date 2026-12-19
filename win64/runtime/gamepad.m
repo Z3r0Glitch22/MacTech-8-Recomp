@@ -6,6 +6,7 @@
 #import <GameController/GameController.h>
 #include "rt.h"
 #include "controller_haptics.h"
+#include "trackpad_haptics.h"
 #include <pthread.h>
 #include <stdatomic.h>
 
@@ -118,6 +119,7 @@ static void haptics_log_bridge(const char *line) {
 void gamepad_start(void) {   // cocoa.c, at app start (main thread)
     mt8_ch_set_log_callback(haptics_log_bridge);
     mt8_ch_start();
+    mt8_tp_start();
     pthread_once(&start_once, start_watching);
 }
 
@@ -214,13 +216,16 @@ int gamepad_rumble(int user, uint16_t left, uint16_t right) {
     pthread_once(&start_once, start_watching);
     if (user < 0 || user >= MAX_PADS)
         return 0;
+    if (!xinput_enabled)
+        left = right = 0;
+    // Optional trackpad cues observe the game's genuine vibration stream independently of controller backend
+    // and of whether a controller is attached. When RT_TRACKPAD_HAPTICS is off this is a single atomic check.
+    mt8_tp_note_rumble(user, left, right);
     pthread_mutex_lock(&pads_mutex);
     int connected = pads[user].controller.extendedGamepad != nil;
     pthread_mutex_unlock(&pads_mutex);
     if (!connected)
         return 0;
-    if (!xinput_enabled)
-        left = right = 0;
     mt8_ch_set_rumble(user, left, right);
     return 1;
 }

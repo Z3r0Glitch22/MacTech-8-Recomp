@@ -91,11 +91,16 @@
  *    before reading the output texture in a subsequent encoder (Metal 4 is
  *    untracked). Output texture handling: caller-provided bridged
  *    id<MTLTexture> with MTLStorageModePrivate (validated).
- *  - Not provided / deferred: MetalFX frame interpolation
- *    (MTLFXFrameInterpolator / MTL4FXFrameInterpolator), temporal denoised
- *    scaler, auto-exposure generation (the engine supplies exposure or enables
- *    autoExposureEnabled), content offset subregions (macOS 27 properties exist
- *    in the SDK but are not exposed in this batch), and Metal 3 scaler fallback.
+ *  - MetalFX frame interpolation (MTL4FXFrameInterpolator) is provided through
+ *    the separate MT8NPFrameInterpolator API below (macOS 26+ / Metal 4 only):
+ *    create with MTL4Compiler, configure prev/current color, depth, motion,
+ *    optional UI and private output textures plus camera/delta parameters, then
+ *    encode into a bridged id<MTL4CommandBuffer>. The host supplies texture
+ *    history, residency and presentation pacing.
+ *  - Not provided / deferred: temporal denoised scaler, automatic exposure
+ *    generation beyond MetalFX's autoExposureEnabled, content offset subregions
+ *    (macOS 27 properties exist in the SDK but are not exposed in this batch),
+ *    and Metal 3 scaler/interpolator fallback.
  *
  * ---------------------------------------------------------------------------
  * INTEGRATION RECIPE
@@ -143,6 +148,7 @@ typedef void *MT8NPContext;          /* platform context (device + optional shar
 typedef void *MT8NPSurface;          /* CAMetalLayer wrapper */
 typedef void *MT8NPSwapchain;        /* drawable configuration over a surface */
 typedef void *MT8NPTemporalScaler;   /* native MTL4FXTemporalScaler wrapper */
+typedef void *MT8NPFrameInterpolator; /* native MTL4FXFrameInterpolator wrapper */
 
 /* ------------------------------------------------------------------------- */
 /* Result codes                                                              */
@@ -651,6 +657,90 @@ int mt8np_temporal_encode_frame(MT8NPTemporalScaler scaler, void *bridged_mtl4_c
                                 const MT8NPTemporalFrame *frame, char *err, size_t err_cap);
 /* Borrowed bridged id<MTL4FXTemporalScaler> for advanced host queries. */
 void *mt8np_temporal_native_scaler(MT8NPTemporalScaler scaler);
+
+/* ------------------------------------------------------------------------- */
+/* Frame interpolation (MTL4FXFrameInterpolator)                             */
+/* ------------------------------------------------------------------------- */
+typedef struct MT8NPInterpDesc {
+    uint32_t struct_size;       /* sizeof or 0 */
+    uint32_t flags;             /* reserved; must be 0 */
+    uint32_t color_format;      /* MT8NPFormat of color/prev-color textures (display resolution) */
+    uint32_t output_format;     /* MT8NPFormat of the interpolated output texture (display resolution) */
+    uint32_t depth_format;      /* MT8NPFormat of the depth texture (input/motion resolution) */
+    uint32_t motion_format;     /* MT8NPFormat of the motion texture (input/motion resolution) */
+    uint32_t ui_format;         /* MT8NPFormat of optional UI texture (0 => output format) */
+    uint32_t input_width;       /* width of depth/motion textures */
+    uint32_t input_height;      /* height of depth/motion textures */
+    uint32_t output_width;      /* width of color/output textures */
+    uint32_t output_height;     /* height of color/output textures */
+    uint32_t reserved0;         /* must be 0 */
+    const char *label;
+} MT8NPInterpDesc;
+
+enum {
+    MT8NP_INTERP_FRAME_FLAG_NONE = 0,
+    MT8NP_INTERP_FRAME_FLAG_RESET = 1u << 0,           /* shouldResetHistory = YES */
+    MT8NP_INTERP_FRAME_FLAG_DEPTH_REVERSED = 1u << 1,  /* depthReversed = YES (near = 1) */
+    MT8NP_INTERP_FRAME_FLAG_UI_COMPOSITED = 1u << 2,   /* uiTexture already contains color+UI composite hint */
+};
+
+typedef struct MT8NPInterpFrame {
+    uint32_t struct_size;       /* sizeof or 0 */
+    uint32_t flags;             /* MT8NP_INTERP_FRAME_FLAG_* */
+    void *prev_color_texture;   /* bridged id<MTLTexture> previous frame color */
+    void *color_texture;        /* bridged id<MTLTexture> current frame color */
+    void *depth_texture;        /* bridged id<MTLTexture> current frame depth */
+    void *motion_texture;       /* bridged id<MTLTexture> current frame motion vectors */
+    void *output_texture;       /* bridged id<MTLTexture> output (must be MTLStorageModePrivate) */
+    void *ui_texture;           /* optional bridged UI texture */
+    float delta_time;           /* seconds between previous and current frame */
+    float near_plane;
+    float far_plane;
+    float field_of_view;        /* vertical FOV in degrees */
+    float aspect_ratio;         /* width / height */
+    float motion_vector_scale_x; /* pixel scale applied to motion vectors (0 => 1.0) */
+    float motion_vector_scale_y;
+    float jitter_offset_x;
+    float jitter_offset_y;
+    uint32_t reserved0;
+} MT8NPInterpFrame;
+
+typedef struct MT8NPInterpInfo {
+    uint32_t struct_size;
+    uint32_t native_metal4fx;   /* 1: MTL4FXFrameInterpolator */
+    uint32_t color_format;
+    uint32_t output_format;
+    uint32_t depth_format;
+    uint32_t motion_format;
+    uint32_t ui_format;
+    uint32_t input_width;
+    uint32_t input_height;
+    uint32_t output_width;
+    uint32_t output_height;
+    uint32_t color_texture_usage;
+    uint32_t prev_color_texture_usage;
+    uint32_t depth_texture_usage;
+    uint32_t motion_texture_usage;
+    uint32_t output_texture_usage;
+    uint32_t ui_texture_usage;
+    uint32_t frame_count;
+    uint32_t reset_count;
+    uint32_t has_frame;
+    char label[64];
+} MT8NPInterpInfo;
+
+int mt8np_metalfx_interp_available(MT8NPContext ctx, uint32_t *out_interp3, uint32_t *out_interp4);
+int mt8np_interp_create(MT8NPContext ctx, const MT8NPInterpDesc *desc,
+                        MT8NPFrameInterpolator *out, char *err, size_t err_cap);
+void mt8np_interp_destroy(MT8NPFrameInterpolator interp);
+int mt8np_interp_query(MT8NPFrameInterpolator interp, MT8NPInterpInfo *out);
+int mt8np_interp_set_frame(MT8NPFrameInterpolator interp, const MT8NPInterpFrame *frame,
+                           char *err, size_t err_cap);
+int mt8np_interp_encode(MT8NPFrameInterpolator interp, void *bridged_mtl4_command_buffer,
+                        char *err, size_t err_cap);
+int mt8np_interp_encode_frame(MT8NPFrameInterpolator interp, void *bridged_mtl4_command_buffer,
+                              const MT8NPInterpFrame *frame, char *err, size_t err_cap);
+void *mt8np_interp_native_interpolator(MT8NPFrameInterpolator interp);
 
 #ifdef __cplusplus
 }

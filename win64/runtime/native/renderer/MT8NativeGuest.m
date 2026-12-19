@@ -6,6 +6,8 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/QuartzCore.h>
+#import <AppKit/AppKit.h>
 #include <mach-o/dyld.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -46,6 +48,13 @@ static _Atomic uint32_t g_icbPurgeEpoch = 2;
 static _Atomic int g_heavyCmdCount;
 static _Atomic uint64_t g_compactSwaps, g_compactSavedBytes, g_compactInflightBytes;
 @class NGCommand;
+@class NGSwapchain;
+static BOOL ng_fg_enabled(void);
+static BOOL ng_fg_present_drawable(NGSwapchain *sc, id<CAMetalDrawable> dr);
+static void ng_fg_note_real_present(void);
+static uint64_t g_fgLastDeltaNs, g_fgLastFovX1000;
+static int64_t g_fgLastMvX1000, g_fgLastMvY1000, g_fgLastJitX1000, g_fgLastJitY1000;
+static uint32_t g_fgLastDepthRev;
 static void ng_compact_cancel_cmd_jobs(NGCommand *cmd);
 static void ng_rid_master_set(uint64_t token, uint64_t rid);
 static void ng_log_mem_snapshot(const char *tag);
@@ -428,6 +437,79 @@ static int g_displaySync = 1;
 static int g_swapImages = 3;
 static int g_gpu_split = 0;
 static int g_gpu_inenc = 0;
+static int g_lowLatency = 0;   // 0 off, 1 native low-latency scheduling, 2 low-latency + boost
+static int g_latencyStats = 0;
+static _Atomic uint64_t g_inputEventNs = 0, g_inputEventCount = 0;
+static _Atomic int g_inAcqPending = 0, g_inPresPending = 0;
+static _Atomic uint64_t g_latAcqSamples = 0, g_latAcqSumNs = 0, g_latAcqMaxNs = 0;
+static _Atomic uint64_t g_latPresSamples = 0, g_latPresSumNs = 0, g_latPresMaxNs = 0;
+static _Atomic uint64_t g_latLastFrameNs = 0, g_latFrameSamples = 0, g_latFrameSumNs = 0, g_latFrameMaxNs = 0;
+static _Atomic uint64_t g_latLastStatNs = 0, g_latLastStatPresent = 0, g_latLastStatInput = 0, g_latLastStatGen = 0;
+static _Atomic uint64_t g_fgGenTotal = 0;
+void mt8_native_guest_note_input_event(void) {
+    uint64_t t = ng_now_ns();
+    atomic_store_explicit(&g_inputEventNs, t, memory_order_relaxed);
+    atomic_store_explicit(&g_inAcqPending, 1, memory_order_release);
+    atomic_store_explicit(&g_inPresPending, 1, memory_order_release);
+    atomic_fetch_add_explicit(&g_inputEventCount, 1, memory_order_relaxed);
+}
+static void ng_latency_note_acquire(void) {
+    if (atomic_exchange_explicit(&g_inAcqPending, 0, memory_order_acq_rel) != 1) return;
+    uint64_t now = ng_now_ns(), in = atomic_load_explicit(&g_inputEventNs, memory_order_relaxed);
+    if (!in || now < in || now - in > 500000000ull) return;
+    uint64_t d = now - in;
+    atomic_fetch_add(&g_latAcqSamples, 1);
+    atomic_fetch_add(&g_latAcqSumNs, d);
+    uint64_t m = atomic_load(&g_latAcqMaxNs);
+    while (d > m && !atomic_compare_exchange_weak(&g_latAcqMaxNs, &m, d)) {}
+}
+static void ng_latency_note_present(uint64_t pn) {
+    uint64_t now = ng_now_ns();
+    if (atomic_exchange_explicit(&g_inPresPending, 0, memory_order_acq_rel) == 1) {
+        uint64_t in = atomic_load_explicit(&g_inputEventNs, memory_order_relaxed);
+        if (in && now >= in && now - in <= 500000000ull) {
+            uint64_t d = now - in;
+            atomic_fetch_add(&g_latPresSamples, 1);
+            atomic_fetch_add(&g_latPresSumNs, d);
+            uint64_t m = atomic_load(&g_latPresMaxNs);
+            while (d > m && !atomic_compare_exchange_weak(&g_latPresMaxNs, &m, d)) {}
+        }
+    }
+    uint64_t prev = atomic_exchange(&g_latLastFrameNs, now);
+    if (prev && now > prev && now - prev < 500000000ull) {
+        uint64_t d = now - prev;
+        atomic_fetch_add(&g_latFrameSamples, 1);
+        atomic_fetch_add(&g_latFrameSumNs, d);
+        uint64_t m = atomic_load(&g_latFrameMaxNs);
+        while (d > m && !atomic_compare_exchange_weak(&g_latFrameMaxNs, &m, d)) {}
+    }
+    if (!g_latencyStats) return;
+    uint64_t lastStat = atomic_load(&g_latLastStatNs);
+    if (!lastStat) { atomic_store(&g_latLastStatNs, now); atomic_store(&g_latLastStatPresent, pn); atomic_store(&g_latLastStatInput, atomic_load(&g_inputEventCount)); return; }
+    if (now - lastStat < 5000000000ull) return;
+    uint64_t prevPn = atomic_exchange(&g_latLastStatPresent, pn);
+    uint64_t inCnt = atomic_load(&g_inputEventCount);
+    uint64_t prevIn = atomic_exchange(&g_latLastStatInput, inCnt);
+    atomic_store(&g_latLastStatNs, now);
+    uint64_t acqN = atomic_exchange(&g_latAcqSamples, 0), acqS = atomic_exchange(&g_latAcqSumNs, 0), acqM = atomic_exchange(&g_latAcqMaxNs, 0);
+    uint64_t presN = atomic_exchange(&g_latPresSamples, 0), presS = atomic_exchange(&g_latPresSumNs, 0), presM = atomic_exchange(&g_latPresMaxNs, 0);
+    uint64_t frN = atomic_exchange(&g_latFrameSamples, 0), frS = atomic_exchange(&g_latFrameSumNs, 0), frM = atomic_exchange(&g_latFrameMaxNs, 0);
+    uint64_t iw = atomic_load(&g_t_inflight_wait_ns);
+    (void)iw;
+    double elapsed = (double)(now - lastStat) / 1e9;
+    uint64_t genTotal = atomic_load(&g_fgGenTotal);
+    uint64_t prevGen = atomic_exchange(&g_latLastStatGen, genTotal);
+    uint64_t genDelta = genTotal >= prevGen ? genTotal - prevGen : 0;
+    uint64_t presented = pn - prevPn;
+    NG_LOG("[MT8-LL] mode=%d max_inflight=%d swap_images=%d display_sync=%d rendered=%llu generated=%llu render_fps=%.1f display_fps=%.1f input_events=%llu | in->acquire avg=%.2fms max=%.2fms n=%llu | in->present avg=%.2fms max=%.2fms n=%llu | frame_interval mean=%.2fms max=%.2fms n=%llu",
+           g_lowLatency, g_maxInflight, g_swapImages, g_displaySync, (unsigned long long)presented,
+           (unsigned long long)genDelta, elapsed > 0 ? (double)presented / elapsed : 0.0,
+           elapsed > 0 ? (double)(presented + genDelta) / elapsed : 0.0,
+           (unsigned long long)(inCnt - prevIn),
+           acqN ? (double)acqS / 1e6 / (double)acqN : 0.0, (double)acqM / 1e6, (unsigned long long)acqN,
+           presN ? (double)presS / 1e6 / (double)presN : 0.0, (double)presM / 1e6, (unsigned long long)presN,
+           frN ? (double)frS / 1e6 / (double)frN : 0.0, (double)frM / 1e6, (unsigned long long)frN);
+}
 static void ng_rm_grow(NGResMap *m) {
     uint32_t nc = m->cap ? m->cap * 2 : 1024;
     uintptr_t *nk = (uintptr_t *)calloc(nc, sizeof(uintptr_t));
@@ -1177,9 +1259,78 @@ typedef struct NGCacheRec {
 @property (nonatomic) int acquiredIndex;
 @property (nonatomic) uint32_t nextIndex;
 @property (nonatomic) BOOL presentedPending;
+@property (nonatomic) VkColorSpaceKHR colorSpace;
+@property (nonatomic) BOOL hdrEDR;
+@property (nonatomic) BOOL hdrLinear;
+@property (nonatomic) float hdrMinLuminance;
+@property (nonatomic) float hdrMaxLuminance;
+@property (nonatomic) float hdrMaxCLL;
+@property (nonatomic) float hdrMaxFALL;
 @end
 @implementation NGSwapchain
 @end
+
+// ---------------------------------------------------------------------------
+// Native HDR / EDR presentation helpers
+// ---------------------------------------------------------------------------
+static BOOL ng_is_hdr_colorspace(VkColorSpaceKHR cs) {
+    switch (cs) {
+        case VK_COLOR_SPACE_DISPLAY_P3_NONLINEAR_EXT:
+        case VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT:
+        case VK_COLOR_SPACE_DISPLAY_P3_LINEAR_EXT:
+        case VK_COLOR_SPACE_DCI_P3_NONLINEAR_EXT:
+        case VK_COLOR_SPACE_BT709_NONLINEAR_EXT:
+        case VK_COLOR_SPACE_BT2020_LINEAR_EXT:
+        case VK_COLOR_SPACE_HDR10_ST2084_EXT:
+        case VK_COLOR_SPACE_HDR10_HLG_EXT:
+        case VK_COLOR_SPACE_EXTENDED_SRGB_NONLINEAR_EXT:
+            return YES;
+        default:
+            return NO;
+    }
+}
+
+static NSScreen *ng_layer_screen(CAMetalLayer *layer) {
+    if (!layer) return [NSScreen mainScreen];
+    if ([layer.delegate isKindOfClass:[NSView class]]) {
+        NSWindow *w = ((NSView *)layer.delegate).window;
+        if (w.screen) return w.screen;
+    }
+    for (NSWindow *w in NSApp.windows) {
+        if (w.contentView.layer == layer) { if (w.screen) return w.screen; }
+    }
+    return [NSScreen mainScreen];
+}
+
+static BOOL ng_layer_edr_capable(CAMetalLayer *layer) {
+    const char *v = getenv("MT8_HDR");
+    if (v && v[0] == '0') return NO;
+    if (v && v[0] == '1') return YES;
+    NSScreen *screen = ng_layer_screen(layer);
+    if (!screen) return NO;
+    return screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.001 ? YES : NO;
+}
+
+static uint32_t ng_surface_formats_for_layer(CAMetalLayer *layer, VkSurfaceFormatKHR *out, uint32_t cap) {
+    VkSurfaceFormatKHR fmts[12];
+    uint32_t n = 0;
+    fmts[n++] = (VkSurfaceFormatKHR){ VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
+    fmts[n++] = (VkSurfaceFormatKHR){ VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
+    fmts[n++] = (VkSurfaceFormatKHR){ VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
+    if (ng_layer_edr_capable(layer)) {
+        // The engine's Vulkan HDR swapchain negotiation requires an HDR10 ST2084 color space with one of the
+        // packed 10-bit RGB formats. CAMetalLayer accepts RGB10A2Unorm / BGR10A2Unorm directly, and macOS'
+        // ITU-R BT.2100 PQ color space + CAEDRMetadata present the engine's existing HDR10 tone-mapped/calibrated
+        // output via EDR without any extra rendering pass.
+        fmts[n++] = (VkSurfaceFormatKHR){ VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT };
+        fmts[n++] = (VkSurfaceFormatKHR){ VK_FORMAT_A2R10G10B10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT };
+    }
+    if (out) {
+        uint32_t k = cap < n ? cap : n;
+        for (uint32_t i = 0; i < k; i++) out[i] = fmts[i];
+    }
+    return n;
+}
 
 @interface NGExtent : NSObject
 @end
@@ -1635,7 +1786,15 @@ static NGDevice *ng_new_device(void) {
     { const char *v = getenv("MT8_HAZARD_UNTRACKED"); if (v && *v) g_hazard_untracked = atoi(v) ? 1 : 0; }
     { const char *a = getenv("MT8_PROFILE_OPS"), *b = getenv("MT8_DEBUG_TIMING"), *c = getenv("MT8_TRACE_HEAVY"); if ((a && *a) || (b && *b) || (c && *c)) g_op_timing = 1; }
     { const char *v = getenv("MT8_DEBUG_TIMING"); if (v && *v) g_dbg_timers = atoi(v) ? 1 : 0; }
-    NG_LOG("submit config max_inflight=%d display_sync=%d swap_images=%d", g_maxInflight, g_displaySync, g_swapImages);
+    { const char *v = getenv("MT8_LOW_LATENCY"); if (!v || !*v) v = getenv("MT8_REFLEX");
+      if (v && *v) { if (!strcmp(v, "2") || !strcmp(v, "boost")) g_lowLatency = 2; else if (strcmp(v, "0") && strcmp(v, "off") && strcmp(v, "false")) g_lowLatency = 1; } }
+    { const char *v = getenv("MT8_LATENCY_STATS"); if (v && *v) g_latencyStats = (strcmp(v, "0") && strcmp(v, "off") && strcmp(v, "false")) ? 1 : 0; if (g_lowLatency) g_latencyStats = 1; }
+    if (g_lowLatency) {
+        g_maxInflight = 1;
+        if (!ng_fg_enabled() && g_swapImages > 2) g_swapImages = 2;
+        if (!getenv("MT8_DISPLAY_SYNC")) g_displaySync = 1;
+    }
+    NG_LOG("submit config max_inflight=%d display_sync=%d swap_images=%d low_latency=%d latency_stats=%d", g_maxInflight, g_displaySync, g_swapImages, g_lowLatency, g_latencyStats);
     NGDevice *d = [NGDevice new];
     if (!g_ngAccelByToken) g_ngAccelByToken = [NSMutableDictionary new];
     if (!g_ngRtAuxRetire) g_ngRtAuxRetire = [NSMutableArray new];
@@ -4951,18 +5110,26 @@ static int ng_exec_part1(int op, CPU *c) {
         return RET(VK_SUCCESS), 1;
     }
     case NG_OP_vkGetPhysicalDeviceSurfaceFormatsKHR: case NG_OP_vkGetPhysicalDeviceSurfaceFormats2KHR: {
-        uint32_t *cnt = PTR(A1); void *out = PTR(A2);
         // Args for surface formats KHR: (physDev=A0, surface=A1, pSurfaceFormatCount=A2, pSurfaceFormats=A3)
-        cnt = PTR(A2); out = PTR(A3);
+        uint32_t *cnt = PTR(A2); void *out = PTR(A3);
         if (!cnt) return RET(VK_ERROR_INITIALIZATION_FAILED), 1;
-        static const VkFormat fmts[] = {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_R8G8B8A8_UNORM};
-        uint32_t n = 3;
+        uint64_t surf = (op == NG_OP_vkGetPhysicalDeviceSurfaceFormats2KHR)
+            ? (A1 ? (uint64_t)(uintptr_t)((const VkPhysicalDeviceSurfaceInfo2KHR *)PTR(A1))->surface : 0) : A1;
+        CAMetalLayer *layer = surf ? (__bridge CAMetalLayer *)(void *)(uintptr_t)surf : nil;
+        VkSurfaceFormatKHR fmts[12];
+        uint32_t n = ng_surface_formats_for_layer(layer, fmts, 12);
         if (!out) { *cnt = n; return RET(VK_SUCCESS), 1; }
         uint32_t k = MIN(*cnt, n);
         if (op == NG_OP_vkGetPhysicalDeviceSurfaceFormatsKHR) {
-            VkSurfaceFormatKHR *sf = out; for (uint32_t i = 0; i < k; i++) { sf[i].format = fmts[i]; sf[i].colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR; }
+            VkSurfaceFormatKHR *sf = out; for (uint32_t i = 0; i < k; i++) sf[i] = fmts[i];
         } else {
-            VkSurfaceFormat2KHR *sf = out; for (uint32_t i = 0; i < k; i++) { memset(&sf[i], 0, sizeof sf[i]); sf[i].sType = VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR; sf[i].surfaceFormat.format = fmts[i]; sf[i].surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR; }
+            VkSurfaceFormat2KHR *sf = out; for (uint32_t i = 0; i < k; i++) { memset(&sf[i], 0, sizeof sf[i]); sf[i].sType = VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR; sf[i].surfaceFormat = fmts[i]; }
+        }
+        static _Atomic int flog;
+        if (atomic_fetch_add(&flog, 1) < 4) {
+            NG_LOG("surface formats n=%u edr_capable=%d first=(fmt=%d cs=%d)%s", n, layer ? (int)ng_layer_edr_capable(layer) : -1,
+                   (int)fmts[0].format, (int)fmts[0].colorSpace,
+                   n > 3 ? [NSString stringWithFormat:@" hdr=(fmt=%d cs=%d)", (int)fmts[3].format, (int)fmts[3].colorSpace].UTF8String : "");
         }
         *cnt = k; return RET(k < n ? VK_INCOMPLETE : VK_SUCCESS), 1;
     }
@@ -4984,10 +5151,62 @@ static int ng_exec_part1(int op, CPU *c) {
         sc.format = si->imageFormat; sc.minImageCount = si->minImageCount; sc.imageCount = MAX(si->minImageCount, 2u);
         if (g_swapImages >= 2) sc.imageCount = MAX(sc.imageCount, (uint32_t)g_swapImages);
         if (sc.imageCount > 3) sc.imageCount = 3;
+        if (g_lowLatency && !ng_fg_enabled() && sc.imageCount > 2) sc.imageCount = 2;
+        if (sc.imageCount < 2) sc.imageCount = 2;
         MTLPixelFormat pf = ng_pf(si->imageFormat); if (pf == MTLPixelFormatInvalid) pf = MTLPixelFormatBGRA8Unorm;
-        layer.device = g_ng_dev.dev; layer.pixelFormat = pf; layer.framebufferOnly = NO; layer.opaque = YES;
-        layer.drawableSize = CGSizeMake(sc.width, sc.height); layer.maximumDrawableCount = sc.imageCount; layer.allowsNextDrawableTimeout = YES;
-        layer.displaySyncEnabled = (g_displaySync != 0);
+        VkColorSpaceKHR cs = si->imageColorSpace;
+        BOOL wantsHDR = ng_is_hdr_colorspace(cs);
+        BOOL edrCapable = ng_layer_edr_capable(layer);
+        if (wantsHDR && !edrCapable) {
+            NG_LOG("swapchain HDR request rejected: display has no EDR capability (fmt=%d cs=%d)", (int)si->imageFormat, (int)cs);
+            return RET(VK_ERROR_FORMAT_NOT_SUPPORTED), 1;
+        }
+        NSScreen *screen = ng_layer_screen(layer);
+        CGFloat edrCurrent = screen ? screen.maximumExtendedDynamicRangeColorComponentValue : 1.0;
+        CGFloat edrPotential = screen ? screen.maximumPotentialExtendedDynamicRangeColorComponentValue : 1.0;
+        sc.colorSpace = cs;
+        sc.hdrEDR = wantsHDR;
+        sc.hdrLinear = (cs == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT || cs == VK_COLOR_SPACE_DISPLAY_P3_LINEAR_EXT ||
+                        cs == VK_COLOR_SPACE_BT2020_LINEAR_EXT) ? YES : NO;
+        @try {
+            layer.device = g_ng_dev.dev;
+            layer.pixelFormat = pf;
+            if (layer.pixelFormat != pf) {
+                NG_LOG("swapchain pixel format rejected by CAMetalLayer: vkfmt=%d metal=%lu requested=%lu", (int)si->imageFormat, (unsigned long)layer.pixelFormat, (unsigned long)pf);
+                return RET(VK_ERROR_FORMAT_NOT_SUPPORTED), 1;
+            }
+            layer.framebufferOnly = NO; layer.opaque = YES;
+            NSUInteger maxDrawables = sc.imageCount;
+            // Keep three drawables available so UI-enabled frame generation can acquire an
+            // extra drawable for the interpolated frame even when low-latency mode reduces the
+            // engine swapchain to two images.
+            if (maxDrawables < 3) maxDrawables = 3;
+            layer.drawableSize = CGSizeMake(sc.width, sc.height); layer.maximumDrawableCount = maxDrawables; layer.allowsNextDrawableTimeout = YES;
+            layer.displaySyncEnabled = (g_lowLatency ? YES : (g_displaySync != 0));
+            layer.wantsExtendedDynamicRangeContent = wantsHDR ? YES : NO;
+            CGColorSpaceRef csref = NULL;
+            if (wantsHDR) {
+                if (cs == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT) csref = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB);
+                else if (cs == VK_COLOR_SPACE_DISPLAY_P3_LINEAR_EXT) csref = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearDisplayP3);
+                else if (cs == VK_COLOR_SPACE_DISPLAY_P3_NONLINEAR_EXT) csref = CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3);
+                else if (cs == VK_COLOR_SPACE_HDR10_ST2084_EXT) csref = CGColorSpaceCreateWithName(kCGColorSpaceITUR_2100_PQ);
+                else if (cs == VK_COLOR_SPACE_HDR10_HLG_EXT) csref = CGColorSpaceCreateWithName(kCGColorSpaceITUR_2100_HLG);
+                else if (cs == VK_COLOR_SPACE_EXTENDED_SRGB_NONLINEAR_EXT) csref = CGColorSpaceCreateWithName(kCGColorSpaceExtendedSRGB);
+                if (!csref) csref = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB);
+                if (csref) { layer.colorspace = csref; CGColorSpaceRelease(csref); }
+                float scale = (cs == VK_COLOR_SPACE_HDR10_ST2084_EXT || cs == VK_COLOR_SPACE_HDR10_HLG_EXT) ? 10000.0f : 100.0f;
+                float maxLum = sc.hdrMaxLuminance > 0.0f ? sc.hdrMaxLuminance : 1000.0f;
+                float minLum = sc.hdrMinLuminance > 0.0f ? sc.hdrMinLuminance : 0.005f;
+                layer.EDRMetadata = [CAEDRMetadata HDR10MetadataWithMinLuminance:minLum maxLuminance:maxLum opticalOutputScale:scale];
+            } else {
+                CGColorSpaceRef csref = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                if (csref) { layer.colorspace = csref; CGColorSpaceRelease(csref); }
+                layer.EDRMetadata = nil;
+            }
+        } @catch (NSException *ex) {
+            NG_LOG("swapchain layer configuration raised: %s", ex.reason.UTF8String ?: "exception");
+            return RET(VK_ERROR_INITIALIZATION_FAILED), 1;
+        }
         if (@available(macOS 26.0, *)) { if (layer.residencySet) [g_ng_dev.queue addResidencySet:layer.residencySet]; }
         sc.images = [NSMutableArray new];
         for (uint32_t i = 0; i < sc.imageCount; i++) {
@@ -5005,7 +5224,10 @@ static int ng_exec_part1(int op, CPU *c) {
             [sc.images addObject:im];
         }
         sc.acquiredIndex = -1;
-        NG_LOG("swapchain created %ux%u fmt=%d images=%u layer=%p", sc.width, sc.height, (int)si->imageFormat, sc.imageCount, layer);
+        NG_LOG("swapchain created %ux%u fmt=%d cs=%d hdr=%d linear=%d layerFmt=%lu draws=%u layer=%p edr=%.2f/%.2f wantsEDR=%d meta=%d",
+               sc.width, sc.height, (int)si->imageFormat, (int)cs, wantsHDR ? 1 : 0, sc.hdrLinear ? 1 : 0,
+               (unsigned long)layer.pixelFormat, sc.imageCount, layer, edrCurrent, edrPotential,
+               layer.wantsExtendedDynamicRangeContent ? 1 : 0, layer.EDRMetadata != nil ? 1 : 0);
         *out = (VkSwapchainKHR)(uintptr_t)ng_tok(sc); return RET(VK_SUCCESS), 1;
     }
     case NG_OP_vkDestroySwapchainKHR: {
@@ -5046,6 +5268,7 @@ static int ng_exec_part1(int op, CPU *c) {
             else {
                 uint32_t idx = sc.nextIndex % (uint32_t)sc.images.count; sc.nextIndex++;
                 NGImage *im = sc.images[idx];
+                ng_latency_note_acquire();
                 // Release old slot resources from our residency (drawable base textures are managed by layer.residencySet)
                 if (im.mtl && im.mtl != dr.texture) { [g_ng_dev removeResidentLater:im.mtl]; }
                 if (im.mtl) {
@@ -5079,6 +5302,7 @@ static int ng_exec_part1(int op, CPU *c) {
         const VkPresentInfoKHR *pi = PTR(A1);
         if (!pi) return RET(VK_ERROR_INITIALIZATION_FAILED), 1;
         uint64_t pn = atomic_fetch_add(&g_st_present, 1) + 1;
+        ng_latency_note_present(pn);
         if ((pn % 30) == 0) ng_memory_governor_tick();
         if (ng_synctrace_on(pn)) NG_LOG("SYNC present pn=%llu tid=%p t=%llums", (unsigned long long)pn, (void*)pthread_self(), (unsigned long long)ng_sync_tms());
         if (g_traceHeavy) {
@@ -5238,11 +5462,13 @@ static int ng_exec_part1(int op, CPU *c) {
                     id<CAMetalDrawable> dr = im.drawable;
                     if (dr) {
                         if (im.mtl) ng_capture_pending_screenshot(g_ng_dev, im.mtl);
+                        if (ng_fg_enabled()) ng_fg_present_drawable(sc, dr);
                         uint64_t _pr0 = ng_now_ns();
                         [g_ng_dev.queue signalDrawable:dr];
                         [dr present];
                         atomic_fetch_add(&g_t_present_ns, ng_now_ns() - _pr0);
                         atomic_fetch_add(&g_presents, 1);
+                        ng_fg_note_real_present();
                         if (im.mtl) [g_ng_dev removeResidentLater:im.mtl];
                         im.drawable = nil;
                         sc.acquiredIndex = -1;
@@ -5253,7 +5479,37 @@ static int ng_exec_part1(int op, CPU *c) {
         return RET(VK_SUCCESS), 1;
     }
     case NG_OP_vkGetSwapchainStatusKHR: return RET(VK_SUCCESS), 1;
-    case NG_OP_vkSetHdrMetadataEXT: return RET(VK_SUCCESS), 1;
+    case NG_OP_vkSetHdrMetadataEXT: {
+        uint32_t count = (uint32_t)A1;
+        VkSwapchainKHR *scs = PTR(A2);
+        const VkHdrMetadataEXT *md = PTR(A3);
+        if (scs && md) {
+            for (uint32_t i = 0; i < count; i++) {
+                NGSwapchain *sc = scs[i] ? NG_OBJ(NGSwapchain, (uint64_t)(uintptr_t)scs[i]) : nil;
+                if (!sc) continue;
+                VkHdrMetadataEXT m = md[i];
+                sc.hdrMinLuminance = m.minLuminance;
+                sc.hdrMaxLuminance = m.maxLuminance;
+                sc.hdrMaxCLL = m.maxContentLightLevel;
+                sc.hdrMaxFALL = m.maxFrameAverageLightLevel;
+                if (sc.hdrEDR) {
+                    float scale = (sc.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT || sc.colorSpace == VK_COLOR_SPACE_HDR10_HLG_EXT) ? 10000.0f : 100.0f;
+                    float maxLum = m.maxLuminance > 0.0f ? m.maxLuminance : 1000.0f;
+                    float minLum = m.minLuminance > 0.0f ? m.minLuminance : 0.005f;
+                    @try { sc.layer.EDRMetadata = [CAEDRMetadata HDR10MetadataWithMinLuminance:minLum maxLuminance:maxLum opticalOutputScale:scale]; } @catch (NSException *ex) { (void)ex; }
+                }
+                static _Atomic int hlog;
+                if (atomic_fetch_add(&hlog, 1) < 6) {
+                    NG_LOG("HDR metadata cs=%d min=%.4f max=%.1f maxCLL=%.1f maxFALL=%.1f primaries=(r %.4f,%.4f g %.4f,%.4f b %.4f,%.4f wp %.4f,%.4f) hdr=%d scale=%.0f",
+                           (int)sc.colorSpace, m.minLuminance, m.maxLuminance, m.maxContentLightLevel, m.maxFrameAverageLightLevel,
+                           m.displayPrimaryRed.x, m.displayPrimaryRed.y, m.displayPrimaryGreen.x, m.displayPrimaryGreen.y,
+                           m.displayPrimaryBlue.x, m.displayPrimaryBlue.y, m.whitePoint.x, m.whitePoint.y,
+                           sc.hdrEDR ? 1 : 0, (sc.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT || sc.colorSpace == VK_COLOR_SPACE_HDR10_HLG_EXT) ? 10000.0f : 100.0f);
+                }
+            }
+        }
+        return RET(VK_SUCCESS), 1;
+    }
 
     // ---------------- descriptor pools / layouts / sets ----------------
     case NG_OP_vkCreateDescriptorSetLayout: {
@@ -8578,6 +8834,374 @@ static MT8NPContext ng_np_context(void) {
     return c;
 }
 
+// ---------------------------------------------------------------------------
+// Native MetalFX frame interpolation (MTL4FXFrameInterpolator)
+// ---------------------------------------------------------------------------
+@interface NGFrameGen : NSObject
+@property (nonatomic) BOOL enabled, disabled;
+@property (nonatomic) BOOL historyValid, pendingValid, pendingReset, pendingDepthReversed;
+@property (nonatomic) uint32_t rendered, generated, failures, skippedNoInput, resets, displayed;
+@property (nonatomic) uint32_t cfgOutW, cfgOutH, cfgInW, cfgInH, cfgColorFmt, cfgDepthFmt, cfgMotionFmt, cfgDepthTexId, cfgMotionTexId;
+@property (nonatomic) uint32_t failedCfgValid, failColorFmt, failDepthFmt, failMotionFmt, failOutW, failOutH;
+@property (nonatomic) MT8NPFrameInterpolator interp;
+@property (nonatomic, strong) id<MTLTexture> prevColor, workColor, interpOut;
+@property (nonatomic, strong) id<MTLTexture> pendingDepth, pendingMotion;
+@property (nonatomic) uint32_t pendingInW, pendingInH, pendingOutW, pendingOutH;
+@property (nonatomic) float pendingNear, pendingFar, pendingFovRads, pendingMvX, pendingMvY, pendingJitterX, pendingJitterY;
+@property (nonatomic) uint64_t lastPresentNs, startNs;
+@property (nonatomic, strong) id<MTLTexture> lastResidentDepth, lastResidentMotion;
+@end
+@implementation NGFrameGen
+@end
+
+static NGFrameGen *g_fgState = nil;
+static dispatch_semaphore_t g_fgSem = NULL;
+static _Atomic uint64_t g_fgFeedbackCount = 0, g_fgFeedbackGpuNs = 0;
+
+static NGFrameGen *ng_fg_state(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        g_fgState = [NGFrameGen new];
+        g_fgSem = dispatch_semaphore_create(1);
+        const char *v = getenv("MT8_FRAME_GEN");
+        if (!v || !*v) v = getenv("MT8_FG");
+        BOOL on = (v && *v && strcmp(v, "0") && strcmp(v, "off") && strcmp(v, "false")) ? YES : NO;
+        g_fgState.enabled = on;
+        g_fgState.startNs = ng_now_ns();
+        if (on) NG_LOG("[MT8-FG] native MetalFX frame interpolation requested (MTL4FXFrameInterpolator; env override; off unless FFX temporal upscaler dispatches)");
+    });
+    return g_fgState;
+}
+
+static BOOL ng_fg_enabled(void) { return ng_fg_state().enabled ? YES : NO; }
+
+/* Called from the settings apply hub with the UI "MetalFX Frame Generation" request (On only
+ * takes effect while Apple MetalFX is the active upscaler). The MT8_FRAME_GEN/MT8_FG environment
+ * override, when set, always wins for automated probes. */
+void mt8_native_guest_framegen_set_request(int on) {
+    const char *v = getenv("MT8_FRAME_GEN"); if (!v || !*v) v = getenv("MT8_FG");
+    if (v && *v) return;
+    NGFrameGen *fg = ng_fg_state();
+    BOOL want = on ? YES : NO;
+    if (fg.enabled == want) return;
+    fg.enabled = want;
+    fg.historyValid = NO; fg.pendingValid = NO;
+    fg.pendingReset = NO; fg.pendingDepth = nil; fg.pendingMotion = nil;
+    NG_LOG("[MT8-FG] settings request=%d enabled=%d", on ? 1 : 0, want ? 1 : 0);
+}
+
+static void ng_fg_add_resident_textures(NSArray<id<MTLTexture>> *textures) {
+    if (!g_ng_dev || !g_ng_dev.residency || !textures.count) return;
+    NSMutableArray<id<MTLAllocation>> *newOnes = [NSMutableArray array];
+    for (id<MTLTexture> t in textures) if (t) [newOnes addObject:(id<MTLAllocation>)t];
+    if (!newOnes.count) return;
+    NSUInteger n = newOnes.count;
+    __unsafe_unretained id<MTLAllocation> *arr = (__unsafe_unretained id<MTLAllocation> *)malloc(n * sizeof(id));
+    if (!arr) return;
+    for (NSUInteger i = 0; i < n; i++) arr[i] = newOnes[i];
+    [g_ng_dev.residency addAllocations:arr count:n];
+    free(arr);
+    [g_ng_dev.residency commit];
+}
+
+static BOOL ng_fg_create_config(NGFrameGen *fg, MT8NPContext np, MTLPixelFormat colorPf, uint32_t outW, uint32_t outH,
+                                id<MTLTexture> depthTex, id<MTLTexture> motionTex, uint32_t inW, uint32_t inH) {
+    MT8NPFormat cf = mt8np_format_from_native((uint32_t)colorPf);
+    MT8NPFormat of = cf;
+    MT8NPFormat df = mt8np_format_from_native((uint32_t)depthTex.pixelFormat);
+    MT8NPFormat mf = mt8np_format_from_native((uint32_t)motionTex.pixelFormat);
+    if (fg.interp) { mt8np_interp_destroy(fg.interp); fg.interp = NULL; }
+    fg.prevColor = nil; fg.workColor = nil; fg.interpOut = nil; fg.historyValid = NO;
+    fg.pendingValid = NO;
+    if (cf == MT8NP_FMT_UNDEFINED || of == MT8NP_FMT_UNDEFINED || df == MT8NP_FMT_UNDEFINED || mf == MT8NP_FMT_UNDEFINED) {
+        if (fg.failures < 6) NG_LOG("[MT8-FG] unsupported format color=%lu depth=%lu motion=%lu", (unsigned long)colorPf, (unsigned long)depthTex.pixelFormat, (unsigned long)motionTex.pixelFormat);
+        fg.failures++;
+        fg.failedCfgValid = 1; fg.failColorFmt = (uint32_t)colorPf; fg.failDepthFmt = (uint32_t)depthTex.pixelFormat; fg.failMotionFmt = (uint32_t)motionTex.pixelFormat; fg.failOutW = outW; fg.failOutH = outH;
+        return NO;
+    }
+    MT8NPInterpDesc idesc; memset(&idesc, 0, sizeof idesc);
+    idesc.struct_size = sizeof idesc;
+    idesc.color_format = (uint32_t)cf;
+    idesc.output_format = (uint32_t)of;
+    idesc.depth_format = (uint32_t)df;
+    idesc.motion_format = (uint32_t)mf;
+    idesc.ui_format = (uint32_t)of;
+    idesc.input_width = inW; idesc.input_height = inH;
+    idesc.output_width = outW; idesc.output_height = outH;
+    idesc.label = "mt8-native-framegen";
+    char err[256] = {0};
+    MT8NPFrameInterpolator fi = NULL;
+    int rc = mt8np_interp_create(np, &idesc, &fi, err, sizeof err);
+    if (rc != MT8NP_OK || !fi) {
+        NG_LOG("[MT8-FG] interpolator create failed rc=%d color=%d depth=%d motion=%d %ux%u->%ux%u: %s", rc, (int)cf, (int)df, (int)mf, inW, inH, outW, outH, err);
+        fg.failures++;
+        fg.failedCfgValid = 1; fg.failColorFmt = (uint32_t)colorPf; fg.failDepthFmt = (uint32_t)depthTex.pixelFormat; fg.failMotionFmt = (uint32_t)motionTex.pixelFormat; fg.failOutW = outW; fg.failOutH = outH;
+        return NO;
+    }
+    fg.interp = fi;
+    MT8NPInterpInfo info; memset(&info, 0, sizeof info); info.struct_size = sizeof info;
+    mt8np_interp_query(fi, &info);
+    fg.cfgOutW = outW; fg.cfgOutH = outH; fg.cfgInW = inW; fg.cfgInH = inH;
+    fg.cfgColorFmt = (uint32_t)colorPf; fg.cfgDepthFmt = (uint32_t)depthTex.pixelFormat; fg.cfgMotionFmt = (uint32_t)motionTex.pixelFormat;
+    fg.failedCfgValid = 0;
+    MTLTextureUsage colorUsage = (MTLTextureUsage)(info.color_texture_usage | info.output_texture_usage |
+                                                    MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget);
+    if (!colorUsage) colorUsage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:colorPf width:outW height:outH mipmapped:NO];
+    td.usage = colorUsage; td.storageMode = MTLStorageModePrivate;
+    fg.prevColor = [g_ng_dev.dev newTextureWithDescriptor:td];
+    fg.workColor = [g_ng_dev.dev newTextureWithDescriptor:td];
+    fg.interpOut = [g_ng_dev.dev newTextureWithDescriptor:td];
+    if (!fg.prevColor || !fg.workColor || !fg.interpOut) {
+        NG_LOG("[MT8-FG] texture allocation failed %ux%u fmt=%lu", outW, outH, (unsigned long)colorPf);
+        fg.failures++; mt8np_interp_destroy(fg.interp); fg.interp = NULL; fg.prevColor = nil; fg.workColor = nil; fg.interpOut = nil;
+        return NO;
+    }
+    ng_fg_add_resident_textures(@[fg.prevColor, fg.workColor, fg.interpOut]);
+    fg.lastResidentDepth = nil; fg.lastResidentMotion = nil;
+    NG_LOG("[MT8-FG] interpolator created in=%ux%u out=%ux%u color=%lu output=%lu depth=%lu motion=%lu usage c=%u d=%u m=%u o=%u ui=%u",
+           inW, inH, outW, outH, (unsigned long)info.color_format, (unsigned long)info.output_format, (unsigned long)info.depth_format,
+           (unsigned long)info.motion_format, info.color_texture_usage, info.depth_texture_usage, info.motion_texture_usage,
+           info.output_texture_usage, info.ui_texture_usage);
+    return YES;
+}
+
+static BOOL ng_fg_present_drawable(NGSwapchain *sc, id<CAMetalDrawable> dr) {
+    if (!ng_fg_enabled() || !sc || !dr || !dr.texture) return NO;
+    NGFrameGen *fg = ng_fg_state();
+    if (fg.disabled) return NO;
+    MT8NPContext np = ng_np_context();
+    if (!np) return NO;
+    id<MTLTexture> drawTex = dr.texture;
+    MTLPixelFormat colorPf = drawTex.pixelFormat;
+    uint32_t outW = (uint32_t)drawTex.width, outH = (uint32_t)drawTex.height;
+    if (!outW || !outH) return NO;
+    uint64_t now = ng_now_ns();
+
+    @synchronized (fg) {
+        if (fg.failedCfgValid && fg.failColorFmt == (uint32_t)colorPf && fg.failOutW == outW && fg.failOutH == outH &&
+            fg.pendingValid && fg.failDepthFmt == (uint32_t)fg.pendingDepth.pixelFormat && fg.failMotionFmt == (uint32_t)fg.pendingMotion.pixelFormat) {
+            fg.skippedNoInput++;
+            return NO;
+        }
+        if (!fg.pendingValid || !fg.pendingDepth || !fg.pendingMotion) {
+            fg.skippedNoInput++;
+            return NO;
+        }
+        id<MTLTexture> depthTex = fg.pendingDepth;
+        id<MTLTexture> motionTex = fg.pendingMotion;
+        uint32_t inW = (uint32_t)depthTex.width, inH = (uint32_t)depthTex.height;
+        if (!inW || !inH) return NO;
+        if (fg.interp && (fg.cfgOutW != outW || fg.cfgOutH != outH || fg.cfgInW != inW || fg.cfgInH != inH ||
+                          fg.cfgColorFmt != (uint32_t)colorPf || fg.cfgDepthFmt != (uint32_t)depthTex.pixelFormat ||
+                          fg.cfgMotionFmt != (uint32_t)motionTex.pixelFormat)) {
+            mt8np_interp_destroy(fg.interp); fg.interp = NULL;
+            fg.prevColor = nil; fg.workColor = nil; fg.interpOut = nil; fg.historyValid = NO; fg.pendingValid = NO;
+        }
+        if (!fg.interp) {
+            if (!ng_fg_create_config(fg, np, colorPf, outW, outH, depthTex, motionTex, inW, inH)) {
+                fg.pendingValid = NO;
+                return NO;
+            }
+        }
+        if (!fg.historyValid) {
+            // First frame: capture the final composited drawable as history and present the real frame normally.
+            id<MTL4CommandAllocator> alloc = [g_ng_dev.dev newCommandAllocator];
+            id<MTL4CommandBuffer> cb = [g_ng_dev.dev newCommandBuffer];
+            [cb beginCommandBufferWithAllocator:alloc];
+            [cb useResidencySet:g_ng_dev.residency];
+            id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+            if (!ce) { fg.failures++; return NO; }
+            [ce barrierAfterQueueStages:(MTLStageVertex | MTLStageFragment | MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure)
+                           beforeStages:(MTLStageDispatch | MTLStageBlit) visibilityOptions:MTL4VisibilityOptionDevice];
+            [ce copyFromTexture:drawTex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                     sourceSize:MTLSizeMake(outW, outH, 1) toTexture:fg.prevColor destinationSlice:0 destinationLevel:0
+              destinationOrigin:MTLOriginMake(0, 0, 0)];
+            [ce endEncoding];
+            [cb endCommandBuffer];
+            MTL4CommitOptions *opt = [MTL4CommitOptions new];
+            [opt addFeedbackHandler:^(id<MTL4CommitFeedback> fb) { (void)alloc; (void)cb; (void)fb; }];
+            id<MTL4CommandBuffer> cbs[1] = { cb };
+            @try { [g_ng_dev.queue commit:cbs count:1 options:opt]; }
+            @catch (NSException *ex) { (void)ex; fg.failures++; return NO; }
+            fg.historyValid = YES;
+            fg.pendingReset = NO; fg.pendingValid = NO;
+            fg.lastPresentNs = now;
+            fg.lastResidentDepth = nil; fg.lastResidentMotion = nil;
+            return NO;
+        }
+        // Snapshot pending parameters and consume the pending motion/depth for this rendered frame.
+        float mvx = fg.pendingMvX, mvy = fg.pendingMvY;
+        float nearP = fg.pendingNear, farP = fg.pendingFar, fovRads = fg.pendingFovRads;
+        float jx = fg.pendingJitterX, jy = fg.pendingJitterY;
+        BOOL reset = fg.pendingReset ? YES : NO;
+        BOOL depthRev = fg.pendingDepthReversed ? YES : NO;
+        fg.pendingValid = NO; fg.pendingReset = NO;
+        double dt = fg.lastPresentNs ? (double)(now - fg.lastPresentNs) / 1e9 : (1.0 / 60.0);
+        fg.lastPresentNs = now;
+        if (dt <= 0.0 || dt > 0.1) dt = 1.0 / 60.0;
+
+        BOOL semHeld = NO;
+        if (dispatch_semaphore_wait(g_fgSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC))) != 0) {
+            fg.failures++;
+            if (fg.failures <= 8) NG_LOG("[MT8-FG] timed out waiting for previous interpolated frame to complete");
+            return NO;
+        }
+        semHeld = YES;
+        id<CAMetalDrawable> genDr = nil;
+        @try { genDr = [sc.layer nextDrawable]; } @catch (NSException *ex) { (void)ex; genDr = nil; }
+        if (!genDr || !genDr.texture) {
+            if (semHeld) dispatch_semaphore_signal(g_fgSem);
+            fg.failures++;
+            if (fg.failures <= 8) NG_LOG("[MT8-FG] nextDrawable for interpolated frame returned nil");
+            return NO;
+        }
+        if (@available(macOS 26.0, *)) { [g_ng_dev.queue waitForDrawable:genDr]; }
+
+        if (fg.lastResidentDepth != depthTex || fg.lastResidentMotion != motionTex) {
+            ng_fg_add_resident_textures(@[depthTex, motionTex]);
+            fg.lastResidentDepth = depthTex; fg.lastResidentMotion = motionTex;
+        }
+        id<MTLTexture> workColor = fg.workColor;
+        id<MTLTexture> outTex = fg.interpOut;
+        id<MTL4CommandAllocator> alloc = [g_ng_dev.dev newCommandAllocator];
+        id<MTL4CommandBuffer> cb = [g_ng_dev.dev newCommandBuffer];
+        [cb beginCommandBufferWithAllocator:alloc];
+        [cb useResidencySet:g_ng_dev.residency];
+        id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        if (!ce) { dispatch_semaphore_signal(g_fgSem); fg.failures++; return NO; }
+        [ce barrierAfterQueueStages:(MTLStageVertex | MTLStageFragment | MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure)
+                       beforeStages:(MTLStageDispatch | MTLStageBlit) visibilityOptions:MTL4VisibilityOptionDevice];
+        [ce copyFromTexture:drawTex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                 sourceSize:MTLSizeMake(outW, outH, 1) toTexture:workColor destinationSlice:0 destinationLevel:0
+          destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [ce barrierAfterQueueStages:(MTLStageVertex | MTLStageFragment | MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure)
+                       beforeStages:(MTLStageDispatch | MTLStageBlit) visibilityOptions:MTL4VisibilityOptionDevice];
+        [ce endEncoding];
+
+        MT8NPInterpFrame fr; memset(&fr, 0, sizeof fr);
+        fr.struct_size = sizeof fr;
+        fr.flags = (reset ? MT8NP_INTERP_FRAME_FLAG_RESET : 0u) | (depthRev ? MT8NP_INTERP_FRAME_FLAG_DEPTH_REVERSED : 0u);
+        fr.prev_color_texture = (__bridge void *)fg.prevColor;
+        fr.color_texture = (__bridge void *)workColor;
+        fr.depth_texture = (__bridge void *)depthTex;
+        fr.motion_texture = (__bridge void *)motionTex;
+        fr.output_texture = (__bridge void *)outTex;
+        fr.ui_texture = NULL;
+        fr.delta_time = (float)dt;
+        fr.near_plane = nearP > 0.0f ? nearP : 0.1f;
+        fr.far_plane = farP > fr.near_plane ? farP : 1000.0f;
+        float fovDeg = fovRads > 0.0f ? fovRads * (180.0f / 3.14159265358979323846f) : 90.0f;
+        if (fovDeg < 1.0f || fovDeg > 179.0f) fovDeg = 90.0f;
+        fr.field_of_view = fovDeg;
+        fr.aspect_ratio = (float)outW / (float)outH;
+        // Motion vectors are sampled at input (render) resolution; the interpolator converts
+        // each texel to pixel deltas with motionVectorScale, so pass the FFX/engine scale
+        // (-renderWidth, -renderHeight) directly rather than rescaling to display size.
+        if (mvx == 0.0f && mvy == 0.0f) { mvx = 1.0f; mvy = 1.0f; }
+        fr.motion_vector_scale_x = mvx;
+        fr.motion_vector_scale_y = mvy;
+        fr.jitter_offset_x = 0.0f;
+        fr.jitter_offset_y = 0.0f;
+        char err[256] = {0};
+        int rc = mt8np_interp_set_frame(fg.interp, &fr, err, sizeof err);
+        if (rc == MT8NP_OK) rc = mt8np_interp_encode(fg.interp, (__bridge void *)cb, err, sizeof err);
+        if (rc != MT8NP_OK) {
+            if (semHeld) dispatch_semaphore_signal(g_fgSem);
+            fg.failures++;
+            if (fg.failures <= 8) NG_LOG("[MT8-FG] interpolation encode failed rc=%d: %s", rc, err);
+            return NO;
+        }
+        ce = [cb computeCommandEncoder];
+        if (!ce) { dispatch_semaphore_signal(g_fgSem); fg.failures++; return NO; }
+        [ce barrierAfterQueueStages:(MTLStageVertex | MTLStageFragment | MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure)
+                       beforeStages:(MTLStageBlit) visibilityOptions:MTL4VisibilityOptionDevice];
+        [ce copyFromTexture:outTex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                 sourceSize:MTLSizeMake(outW, outH, 1) toTexture:genDr.texture destinationSlice:0 destinationLevel:0
+          destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [ce endEncoding];
+        [cb endCommandBuffer];
+        MTL4CommitOptions *opt = [MTL4CommitOptions new];
+        [opt addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+            (void)alloc; (void)cb;
+            double gs = fb.GPUStartTime, ge = fb.GPUEndTime;
+            if (ge > gs) atomic_fetch_add(&g_fgFeedbackGpuNs, (uint64_t)((ge - gs) * 1e9));
+            atomic_fetch_add(&g_fgFeedbackCount, 1);
+            dispatch_semaphore_signal(g_fgSem);
+        }];
+        id<MTL4CommandBuffer> cbs[1] = { cb };
+        @try { [g_ng_dev.queue commit:cbs count:1 options:opt]; }
+        @catch (NSException *ex) {
+            (void)ex;
+            dispatch_semaphore_signal(g_fgSem);
+            fg.failures++;
+            if (fg.failures <= 8) NG_LOG("[MT8-FG] commit raised; interpolated frame skipped");
+            return NO;
+        }
+        // The generated mid-frame is displayed before the real rendered frame.
+        [g_ng_dev.queue signalDrawable:genDr];
+        [genDr present];
+        id<MTLTexture> oldPrev = fg.prevColor;
+        fg.prevColor = workColor; fg.workColor = oldPrev;
+        fg.generated++;
+        atomic_fetch_add(&g_fgGenTotal, 1);
+        if (reset) fg.resets++;
+        g_fgLastDeltaNs = (uint64_t)(dt * 1e9);
+        g_fgLastFovX1000 = (uint64_t)(fovDeg * 1000.0);
+        g_fgLastMvX1000 = (int64_t)(fr.motion_vector_scale_x * 1000.0);
+        g_fgLastMvY1000 = (int64_t)(fr.motion_vector_scale_y * 1000.0);
+        g_fgLastJitX1000 = (int64_t)(jx * 1000.0);
+        g_fgLastJitY1000 = (int64_t)(jy * 1000.0);
+        g_fgLastDepthRev = depthRev ? 1u : 0u;
+        return YES;
+    }
+}
+
+// Called once for every real engine-presented drawable. Tracks rendered frames separately
+// from generated frames and emits interval-based statistics (rendered FPS, generated FPS
+// and displayed FPS over the stat window) so they are measured independently.
+static _Atomic int g_fgStatInit = 0;
+static _Atomic uint64_t g_fgStatLastNs = 0, g_fgStatPrevRendered = 0, g_fgStatPrevGenerated = 0;
+static _Atomic int g_fgStatLogged = 0;
+static void ng_fg_note_real_present(void) {
+    if (!ng_fg_enabled()) return;
+    NGFrameGen *fg = ng_fg_state();
+    if (fg.disabled) return;
+    uint64_t now = ng_now_ns();
+    @synchronized (fg) {
+        fg.rendered++;
+        fg.displayed = fg.rendered + fg.generated;
+        if (atomic_load(&g_fgStatInit) == 0) {
+            // Seed the first interval when the first interpolated frame is produced so FPS
+            // reflects steady-state frame generation rather than startup/loading time.
+            if (fg.generated == 0) return;
+            atomic_store(&g_fgStatPrevRendered, fg.rendered);
+            atomic_store(&g_fgStatPrevGenerated, fg.generated);
+            atomic_store(&g_fgStatLastNs, now);
+            atomic_store(&g_fgStatInit, 1);
+            return;
+        }
+        uint64_t lastNs = atomic_load(&g_fgStatLastNs);
+        if (now < lastNs || now - lastNs < 5000000000ull) return;
+        uint64_t prevR = atomic_exchange(&g_fgStatPrevRendered, (uint64_t)fg.rendered);
+        uint64_t prevG = atomic_exchange(&g_fgStatPrevGenerated, (uint64_t)fg.generated);
+        atomic_store(&g_fgStatLastNs, now);
+        double win = (double)(now - lastNs) / 1e9;
+        uint64_t dR = (uint64_t)fg.rendered >= prevR ? (uint64_t)fg.rendered - prevR : 0;
+        uint64_t dG = (uint64_t)fg.generated >= prevG ? (uint64_t)fg.generated - prevG : 0;
+        atomic_fetch_add(&g_fgStatLogged, 1);
+        double elapsed = (double)(now - fg.startNs) / 1e9;
+        uint64_t gdone = atomic_load(&g_fgFeedbackCount), gns = atomic_load(&g_fgFeedbackGpuNs);
+        NG_LOG("[MT8-FG] STAT rendered=%u generated=%u displayed=%u failures=%u resets=%u in=%ux%u out=%ux%u fmt=%lu depthFmt=%lu motionFmt=%lu delta=%.2fms fov=%.1f mv=(%.3f,%.3f) jitter=(%.3f,%.3f) depthRev=%d gpu=%.2fms (%llu frames) window=%.2fs rendered_fps=%.1f generated_fps=%.1f display_fps=%.1f elapsed=%.1fs",
+               fg.rendered, fg.generated, fg.displayed, fg.failures, fg.resets, fg.cfgInW, fg.cfgInH, fg.cfgOutW, fg.cfgOutH,
+               (unsigned long)fg.cfgColorFmt, (unsigned long)fg.cfgDepthFmt, (unsigned long)fg.cfgMotionFmt,
+               (double)g_fgLastDeltaNs / 1e6, (double)g_fgLastFovX1000 / 1000.0, (double)g_fgLastMvX1000 / 1000.0, (double)g_fgLastMvY1000 / 1000.0,
+               (double)g_fgLastJitX1000 / 1000.0, (double)g_fgLastJitY1000 / 1000.0, g_fgLastDepthRev,
+               gdone ? (double)gns / 1e6 / (double)gdone : 0.0, (unsigned long long)gdone, win,
+               dR / win, dG / win, (dR + dG) / win, elapsed);
+    }
+}
+
 static NGFFXContext *ng_ffx_lookup(uint64_t *handle) {
     if (!handle || !*handle) return nil;
     if (!g_ffxLock) return nil;
@@ -8808,6 +9432,35 @@ static void ng_ffx_encode(NGCommand *cmd, NGFFXContext *xc, const NGFFXDispatchD
                 d->motionVectorScale.x, d->motionVectorScale.y, d->jitterOffset.x, d->jitterOffset.y,
                 (int)((fr.flags & MT8NP_TEMPORAL_FRAME_FLAG_RESET) != 0), fr.pre_exposure, (int)((fr.flags & MT8NP_TEMPORAL_FRAME_FLAG_DEPTH_REVERSED) != 0),
                 (unsigned long)output.storageMode);
+            if (ng_fg_enabled()) {
+                NGFrameGen *fg = ng_fg_state();
+                @synchronized (fg) {
+                    fg.pendingValid = YES;
+                    fg.pendingDepth = depth;
+                    fg.pendingMotion = motion;
+                    fg.pendingInW = (uint32_t)depth.width; fg.pendingInH = (uint32_t)depth.height;
+                    fg.pendingOutW = (uint32_t)output.width; fg.pendingOutH = (uint32_t)output.height;
+                    float fgNear = d->cameraNear, fgFar = d->cameraFar;
+                    if (fgNear <= 0.0f) fgNear = 0.1f;
+                    if (fgFar <= 0.0f) fgFar = 1000.0f;
+                    if (fgNear > fgFar) { float ft = fgNear; fgNear = fgFar; fgFar = ft; }
+                    fg.pendingNear = fgNear;
+                    fg.pendingFar = fgFar;
+                    fg.pendingFovRads = d->cameraFovAngleVertical;
+                    fg.pendingMvX = d->motionVectorScale.x;
+                    fg.pendingMvY = d->motionVectorScale.y;
+                    fg.pendingJitterX = d->jitterOffset.x;
+                    fg.pendingJitterY = d->jitterOffset.y;
+                    fg.pendingDepthReversed = (xc.flags & NG_FFX_FLAG_DEPTH_INVERTED) ? YES : NO;
+                    fg.pendingReset = (d->reset || xc.frames <= 1) ? YES : NO;
+                    if (xc.frames <= 4) NG_LOG("[MT8-FG] input#%llu depth=%lux%lu fmt=%lu motion=%lux%lu fmt=%lu out=%lux%lu fmt=%lu mv=(%.3f,%.3f) jitter=(%.3f,%.3f) near=%.3f far=%.1f fovRads=%.3f reset=%d",
+                        (unsigned long long)xc.frames, (unsigned long)depth.width, (unsigned long)depth.height, (unsigned long)depth.pixelFormat,
+                        (unsigned long)motion.width, (unsigned long)motion.height, (unsigned long)motion.pixelFormat,
+                        (unsigned long)output.width, (unsigned long)output.height, (unsigned long)output.pixelFormat,
+                        d->motionVectorScale.x, d->motionVectorScale.y, d->jitterOffset.x, d->jitterOffset.y,
+                        d->cameraNear, d->cameraFar, d->cameraFovAngleVertical, fg.pendingReset ? 1 : 0);
+                }
+            }
         } else {
             xc.failures++;
             if (xc.failures <= 8) NG_LOG("[MT8-FFX] encode: MetalFX encode failed rc=%d: %s", rc, err);

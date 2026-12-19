@@ -62,6 +62,8 @@ const char *mt8_ch_backend_name(MT8CHBackend backend) {
         case MT8CH_BACKEND_HID_XBOX_BT: return "hid_xbox_bt";
         case MT8CH_BACKEND_HID_XBOX_USB: return "hid_xbox_usb";
         case MT8CH_BACKEND_HID_XBOX360: return "hid_xbox360";
+        case MT8CH_BACKEND_HID_DUALSENSE: return "hid_dualsense";
+        case MT8CH_BACKEND_HID_DS4: return "hid_ds4";
         case MT8CH_BACKEND_COREHAPTICS: return "corehaptics";
         case MT8CH_BACKEND_UNSUPPORTED: return "unsupported";
         case MT8CH_BACKEND_NONE:
@@ -71,7 +73,8 @@ const char *mt8_ch_backend_name(MT8CHBackend backend) {
 
 static bool backend_is_hid(MT8CHBackend b) {
     return b == MT8CH_BACKEND_HID_8BITDO_U2W || b == MT8CH_BACKEND_HID_XBOX_BT ||
-           b == MT8CH_BACKEND_HID_XBOX_USB || b == MT8CH_BACKEND_HID_XBOX360;
+           b == MT8CH_BACKEND_HID_XBOX_USB || b == MT8CH_BACKEND_HID_XBOX360 ||
+           b == MT8CH_BACKEND_HID_DUALSENSE || b == MT8CH_BACKEND_HID_DS4;
 }
 static bool backend_is_haptic(MT8CHBackend b) { return backend_is_hid(b) || b == MT8CH_BACKEND_COREHAPTICS; }
 
@@ -117,6 +120,16 @@ static uint8_t backend_magnitude(MT8CHBackend b, uint16_t v) {
     if (b == MT8CH_BACKEND_HID_8BITDO_U2W) return boost_8bitdo_magnitude(v);
     if (b == MT8CH_BACKEND_HID_XBOX360) return (uint8_t)(v >> 8);
     return scale_u16_to(v, 100);
+}
+
+static uint32_t sony_crc32(uint8_t initial, const uint8_t *data, size_t length) {
+    uint32_t crc = 0xFFFFFFFFu ^ (uint32_t)initial;
+    for (size_t i = 0; i < length; i++) {
+        crc ^= data[i];
+        for (int bit = 0; bit < 8; bit++)
+            crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(crc & 1u)));
+    }
+    return crc ^ 0xFFFFFFFFu;
 }
 
 int mt8_ch_encode_rumble(MT8CHBackend backend, uint16_t left, uint16_t right, uint8_t sequence,
@@ -167,6 +180,63 @@ int mt8_ch_encode_rumble(MT8CHBackend backend, uint16_t left, uint16_t right, ui
             *payload_len_out = 8;
             if (description_out) *description_out = "Xbox 360 wired HID rumble report [00 08 00 strong weak 00 00 00]";
             return 0;
+        case MT8CH_BACKEND_HID_DUALSENSE: {
+            uint8_t weak = (uint8_t)(right >> 9);   // high-frequency / small motor
+            uint8_t strong = (uint8_t)(left >> 9);  // low-frequency / large motor
+            if (sequence & 0x80) {
+                // Bluetooth: output report 0x31, 78 bytes, CRC32 over HIDP header 0xA2 + packet prefix.
+                if (payload_capacity < 78) return -1;
+                memset(payload, 0, 78);
+                payload[0] = 0x31; payload[1] = 0x00; payload[2] = 0x10;
+                payload[3] = (weak || strong) ? 0x03 : 0x00; // valid flags 0: rumble emulation + disable audio haptics
+                payload[5] = weak; payload[6] = strong;
+                uint32_t crc = sony_crc32(0xA2, payload, 74);
+                payload[74] = (uint8_t)(crc & 0xFF); payload[75] = (uint8_t)((crc >> 8) & 0xFF);
+                payload[76] = (uint8_t)((crc >> 16) & 0xFF); payload[77] = (uint8_t)((crc >> 24) & 0xFF);
+                *report_id_out = 0x31;
+                *payload_len_out = 78;
+                if (description_out) *description_out = "DualSense Bluetooth HID output report 0x31 (78 bytes, CRC32)";
+            } else {
+                // USB: output report 0x02, 48 bytes; effects state starts at byte 1.
+                if (payload_capacity < 48) return -1;
+                memset(payload, 0, 48);
+                payload[0] = 0x02;
+                payload[1] = (weak || strong) ? 0x03 : 0x00; // emulated rumble enable + disable audio haptics
+                payload[3] = weak; payload[4] = strong;
+                *report_id_out = 0x02;
+                *payload_len_out = 48;
+                if (description_out) *description_out = "DualSense USB HID output report 0x02 [02,flags,00,weak,strong,...]";
+            }
+            return 0;
+        }
+        case MT8CH_BACKEND_HID_DS4: {
+            uint8_t weak = (uint8_t)(right >> 8);   // high-frequency / small right motor
+            uint8_t strong = (uint8_t)(left >> 8);  // low-frequency / large left motor
+            if (sequence & 0x80) {
+                // Bluetooth: output report 0x11, 78 bytes, CRC32 over HIDP header 0xA2 + packet prefix.
+                if (payload_capacity < 78) return -1;
+                memset(payload, 0, 78);
+                payload[0] = 0x11; payload[1] = 0xC4; payload[3] = 0x07; // HID+CRC magic, 4ms report interval, rumble/LED mask
+                payload[6] = weak; payload[7] = strong;
+                uint32_t crc = sony_crc32(0xA2, payload, 74);
+                payload[74] = (uint8_t)(crc & 0xFF); payload[75] = (uint8_t)((crc >> 8) & 0xFF);
+                payload[76] = (uint8_t)((crc >> 16) & 0xFF); payload[77] = (uint8_t)((crc >> 24) & 0xFF);
+                *report_id_out = 0x11;
+                *payload_len_out = 78;
+                if (description_out) *description_out = "DualShock 4 Bluetooth HID output report 0x11 (78 bytes, CRC32)";
+            } else {
+                // USB: output report 0x05, 32 bytes; effects state starts at byte 4.
+                if (payload_capacity < 32) return -1;
+                memset(payload, 0, 32);
+                payload[0] = 0x05;
+                payload[1] = (weak || strong) ? 0x01 : 0x00; // rumble valid flag
+                payload[4] = weak; payload[5] = strong;
+                *report_id_out = 0x05;
+                *payload_len_out = 32;
+                if (description_out) *description_out = "DualShock 4 USB HID output report 0x05 [05,flags,00,00,weak,strong,...]";
+            }
+            return 0;
+        }
         default:
             return -1;
     }
@@ -289,6 +359,40 @@ static void configure_hid_device(MT8CHHidDevice *h) {
         } else {
             h.capability = @"8BitDo Ultimate 2 Wireless: HID output report 5 absent in this connection mode";
         }
+        return;
+    }
+
+    if (h.vendorID == 0x054C) {
+        // Sony DualSense / DualShock 4 raw HID effect reports. USB uses a compact report; Bluetooth wraps the
+        // same effect block in a 78-byte report with a HIDP CRC32. The caller marks Bluetooth with bit 0x80 in
+        // the encoder sequence byte.
+        BOOL isDualSense = (h.productID == 0x0CE6 || h.productID == 0x0DF2 || h.productID == 0x0CE7);
+        BOOL isDS4 = (h.productID == 0x05C4 || h.productID == 0x05C5 || h.productID == 0x09CC || h.productID == 0x0BA0);
+        if (isDualSense) {
+            h.candidateBackend = MT8CH_BACKEND_HID_DUALSENSE;
+            h.reportID = bluetooth ? 0x31 : 0x02;
+            h.maxMagnitude = 255;
+            h.minIntervalUs = bluetooth ? 4000 : 1000;
+            h.independentMotors = true;
+            h.triggerMotors = true;
+            h.capability = bluetooth
+                ? @"Sony DualSense: Bluetooth HID output report 0x31 (effect block + CRC32; independent left/right motors)"
+                : @"Sony DualSense: USB HID output report 0x02 (48-byte effect report; independent left/right motors)";
+            return;
+        }
+        if (isDS4) {
+            h.candidateBackend = MT8CH_BACKEND_HID_DS4;
+            h.reportID = bluetooth ? 0x11 : 0x05;
+            h.maxMagnitude = 255;
+            h.minIntervalUs = bluetooth ? 4000 : 1000;
+            h.independentMotors = true;
+            h.triggerMotors = false;
+            h.capability = bluetooth
+                ? @"Sony DualShock 4: Bluetooth HID output report 0x11 (effect block + CRC32; independent left/right motors)"
+                : @"Sony DualShock 4: USB HID output report 0x05 (32-byte effect report; independent left/right motors)";
+            return;
+        }
+        h.capability = [NSString stringWithFormat:@"Sony controller PID 0x%04x: no raw HID rumble backend (GameController/CoreHaptics fallback if exposed)", h.productID];
         return;
     }
 
@@ -995,6 +1099,8 @@ static void resolve_slots_locked(void) {
         NSString *slot_lower = [NSString stringWithUTF8String:s->name].lowercaseString;
         BOOL slot_is_8bitdo = [slot_lower containsString:@"8bitdo"];
         BOOL slot_is_xbox = [slot_lower containsString:@"xbox"];
+        BOOL slot_is_dualsense = [slot_lower containsString:@"dualsense"] || [slot_lower containsString:@"ps5"];
+        BOOL slot_is_ds4 = [slot_lower containsString:@"dualshock"] || [slot_lower containsString:@"ps4"] || [slot_lower containsString:@"wireless controller"];
         NSInteger best = -1;
         int best_score = 0;
         for (NSUInteger i = 0; i < dev_count; i++) {
@@ -1012,6 +1118,10 @@ static void resolve_slots_locked(void) {
                                  dev.candidateBackend == MT8CH_BACKEND_HID_XBOX360)) score = score > 70 ? score : 70;
             if (slot_is_xbox && [dev_lower containsString:@"xbox"]) score = score > 60 ? score : 60;
             if (slot_is_8bitdo && [dev_lower containsString:@"8bitdo"]) score = score > 60 ? score : 60;
+            if (slot_is_dualsense && dev.candidateBackend == MT8CH_BACKEND_HID_DUALSENSE) score = score > 70 ? score : 70;
+            if (slot_is_ds4 && dev.candidateBackend == MT8CH_BACKEND_HID_DS4) score = score > 70 ? score : 70;
+            if (slot_is_dualsense && [dev_lower containsString:@"dualsense"]) score = score > 60 ? score : 60;
+            if (slot_is_ds4 && ([dev_lower containsString:@"dualshock"] || [dev_lower containsString:@"ps4"])) score = score > 60 ? score : 60;
             if (score > best_score) { best_score = score; best = (NSInteger)i; }
         }
         if (best >= 0) {
@@ -1256,11 +1366,17 @@ static bool worker_hid_send(MT8CHCoreWorkerState *ws, uint16_t left, uint16_t ri
         ws.gipSequence++;
         if (ws.gipSequence == 0) ws.gipSequence = 1;
     }
-    uint8_t payload[16] = {0};
+    uint8_t payload[128] = {0};
     uint8_t report_id = 0;
     int length = 0;
     const char *desc = NULL;
-    if (mt8_ch_encode_rumble(ws.activeBackend, left, right, ws.gipSequence, &report_id, payload,
+    uint8_t encoder_sequence = ws.gipSequence;
+    if (ws.activeBackend == MT8CH_BACKEND_HID_DUALSENSE || ws.activeBackend == MT8CH_BACKEND_HID_DS4) {
+        // Sony USB report IDs (0x02/0x05) vs Bluetooth wrappers (0x31/0x11) are selected by the transport
+        // marker bit in the encoder sequence byte; ws.reportID carries the same distinction.
+        encoder_sequence = (ws.reportID == 0x31 || ws.reportID == 0x11) ? 0x80 : 0x00;
+    }
+    if (mt8_ch_encode_rumble(ws.activeBackend, left, right, encoder_sequence, &report_id, payload,
                              (int)sizeof payload, &length, &desc) != 0) {
         *io_result = -3;
         return false;

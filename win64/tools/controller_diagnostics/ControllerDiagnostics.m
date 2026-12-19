@@ -396,9 +396,17 @@ static int run_selftest(void) {
           (const uint8_t[]){0x09, 0x00, 0x05, 0x09, 0x00, 0x0F, 0x00, 0x00, 0, 0, 0xFF, 0x00, 0xEB}, 13 },
         { "xbox 360 packet", MT8CH_BACKEND_HID_XBOX360, 0x1234, 0xABCD, 0, 0,
           (const uint8_t[]){0x00, 0x08, 0x00, 0x12, 0xAB, 0x00, 0x00, 0x00}, 8 },
+        { "dualsense usb full/50%", MT8CH_BACKEND_HID_DUALSENSE, 65535, 32768, 0, 0x02,
+          (const uint8_t[48]){0x02, 0x03, 0x00, 0x40, 0x7F}, 48 },
+        { "dualsense usb zero stop", MT8CH_BACKEND_HID_DUALSENSE, 0, 0, 0, 0x02,
+          (const uint8_t[48]){0x02, 0x00, 0x00, 0x00, 0x00}, 48 },
+        { "dualshock4 usb full/50%", MT8CH_BACKEND_HID_DS4, 65535, 32768, 0, 0x05,
+          (const uint8_t[32]){0x05, 0x01, 0x00, 0x00, 0x80, 0xFF}, 32 },
+        { "dualshock4 usb zero stop", MT8CH_BACKEND_HID_DS4, 0, 0, 0, 0x05,
+          (const uint8_t[32]){0x05, 0x00, 0x00, 0x00, 0x00, 0x00}, 32 },
     };
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {
-        uint8_t payload[16]; memset(payload, 0xA5, sizeof payload);
+        uint8_t payload[128]; memset(payload, 0xA5, sizeof payload);
         uint8_t report_id = 0xEE; int len = -1; const char *desc = NULL;
         int rc = mt8_ch_encode_rumble(tests[i].backend, tests[i].left, tests[i].right, tests[i].sequence,
                                       &report_id, payload, (int)sizeof payload, &len, &desc);
@@ -408,9 +416,9 @@ static int run_selftest(void) {
         if (!ok) failures++;
     }
     // Non-HID backends must decline raw encoding.
-    uint8_t payload[16]; uint8_t rid = 0; int len = 0;
-    BOOL core_declined = mt8_ch_encode_rumble(MT8CH_BACKEND_COREHAPTICS, 0, 0, 0, &rid, payload, 16, &len, NULL) != 0;
-    BOOL unsupported_declined = mt8_ch_encode_rumble(MT8CH_BACKEND_UNSUPPORTED, 0, 0, 0, &rid, payload, 16, &len, NULL) != 0;
+    uint8_t payload[128]; uint8_t rid = 0; int len = 0;
+    BOOL core_declined = mt8_ch_encode_rumble(MT8CH_BACKEND_COREHAPTICS, 0, 0, 0, &rid, payload, 128, &len, NULL) != 0;
+    BOOL unsupported_declined = mt8_ch_encode_rumble(MT8CH_BACKEND_UNSUPPORTED, 0, 0, 0, &rid, payload, 128, &len, NULL) != 0;
     printf("%s non-HID backends decline raw encoding\n", (core_declined && unsupported_declined) ? "PASS" : "FAIL");
     if (!(core_declined && unsupported_declined)) failures++;
     printf("selftest %s (failures=%d)\n", failures == 0 ? "PASS" : "FAIL", failures);
