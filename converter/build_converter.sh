@@ -45,7 +45,7 @@ info = {
     "CFBundleExecutable": "MacTech8Converter",
     "CFBundlePackageType": "APPL",
     "CFBundleShortVersionString": "1.0.2",
-    "CFBundleVersion": "3",
+    "CFBundleVersion": "4",
     "LSMinimumSystemVersion": "26.0",
     "LSApplicationCategoryType": "public.app-category.games",
     "NSHighResolutionCapable": True,

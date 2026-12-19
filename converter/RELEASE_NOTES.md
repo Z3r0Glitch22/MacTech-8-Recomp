@@ -1,7 +1,8 @@
 # Mac Tech 8 Converter 1.0.2 (Hotfix / Prerelease)
 
 Hotfix release for the 1.0.1 beta, superseding it as the newest converter build. This remains a prerelease
-hotfix for the experimental beta — it is not a stable release.
+hotfix for the experimental beta — it is not a stable release. Build 4 also fixes conversion when the converter
+workspace, framework or game folder path contains spaces.
 
 ## Hotfix fixes (native Metal 4 renderer)
 
@@ -47,6 +48,11 @@ growing:
   sweep active in the live startup/menu validation sample).
 - **Documentation:** `docs/native-metal4.md` and `docs/diagnostics.md` document the compaction pipeline, governor
   tiers, `MT8_AS_COMPACT` controls and new log fields.
+- **Conversion from paths containing spaces:** the profile makefiles, conversion script, packaging flags and
+  translator invocation now quote the workspace, framework, Python/translator, include and resource paths. The
+  converter can convert from its default `~/Library/Application Support/MacTech8/Converter` workspace (or a custom
+  `--work` directory) and from a Steam game folder containing spaces without translation, compilation, linking or
+  packaging failures.
 - **Inherited from 1.0.1 Beta 1:** first timeout/OOM recovery (recoverable code 1 with 8-failure cap), earlier
   memory governor, 1024-command ICB chunk rounding, `NSValue` cast fix, controller haptics/diagnostics helper.
 
@@ -125,8 +131,11 @@ CLI conversion uses the same embedded engine:
 - **Framework host regression (base):** `make -C tests/host macos` passed (`all passed`); the full 277-check GPU
   suite passed for the 1.0.0 rc1 base modules.
 - **Hotfix build verification:** updated converter app embeds the updated framework/profile sources and reports
-  version `1.0.2` (build 3). The test game app built from the same sources passed
-  `codesign --verify --deep --strict`; bundled controller diagnostics `--selftest` passes all raw HID packet
+  version `1.0.2` (build 4). The release converter app was run headless from a clean workspace whose path contains
+  spaces against the installed game path under `Application Support`; it completed with exit 0 (translated 218,597
+  game functions and 670 Bink functions, built the ARM64 app, captured/converted the 1,011 shader modules, packaged
+  the app bundle and passed `codesign --verify --deep --strict`). The test game app built from the same sources
+  passed `codesign --verify --deep --strict`; bundled controller diagnostics `--selftest` passes all raw HID packet
   encoding checks; DMG contents passed signing/checksum checks and contain no game binaries, translated code,
   captured shaders/metallibs, saves, logs or credentials.
 - **Round 8 reproduction (Beta 1):** 8,821 post-INGAME samples at median 50.76 rendered FPS, 8BitDo raw HID

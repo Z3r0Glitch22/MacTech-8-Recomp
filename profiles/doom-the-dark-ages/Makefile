@@ -20,11 +20,11 @@ NATIVE    ?=
 PATCHES   ?=
 
 # The preserved checkpoint's AVX/EVEX translator and compatibility headers.
-TRANSLATE = $(PYTHON) $(FW)/win64/tools/mt8/recomp64.py
+TRANSLATE = "$(PYTHON)" "$(FW)/win64/tools/mt8/recomp64.py"
 EXTRA_GEN_CFLAGS ?= -O1 -fno-fast-math -ffp-contract=off -std=gnu11 \
-                    -I$(FW)/win64/runtime/mt8 -I$(FW)/win64/tools/mt8
-EXTRA_CFLAGS ?= -I$(FW)/win64/runtime/native -I$(FW)/win64/runtime/mt8 \
-                -I$(FW)/win64/tools/mt8 -I$(CURDIR)/payload_lift
+                    -I"$(FW)/win64/runtime/mt8" -I"$(FW)/win64/tools/mt8"
+EXTRA_CFLAGS ?= -I"$(FW)/win64/runtime/native" -I"$(FW)/win64/runtime/mt8" \
+                -I"$(FW)/win64/tools/mt8" -I"$(CURDIR)/payload_lift"
 
 -include modules.mk
 # payload.mk is generated locally by scripts/build.sh once the Steam DRM payload has been dumped and translated:

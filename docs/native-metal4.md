@@ -233,7 +233,8 @@ its pending validation items are recorded in `converter/RELEASE_NOTES.md`.
   not run in this checkout because the framework's other `third_party/` git submodules (dxvk, ffmpeg, spirv-cross,
   etc.) are not initialized.
 - **Clean ARM64 conversion:** the release `Mac Tech 8 Converter.app` was run headless from a clean work directory
-  against the installed supported game copy. It exited 0: translated 218,597 game functions + 670 Bink functions,
+  against the installed supported game copy (including a revalidation from a workspace path containing spaces
+  after the path-quoting fix). It exited 0: translated 218,597 game functions + 670 Bink functions,
   prepared 9 override targets, built the bootstrap and final ARM64 executables, dumped/translated the 233,472-byte
   Steam DRM payload as module `steamdrmp`, captured the full 1,011-module SPIR-V set (939 graphics + 72 RT), built
   `guest_graphics.metallib` (21.7 MB) and `guest_rt.metallib` (3.24 MB), generated refined `ssbo_writes.txt`
@@ -298,4 +299,7 @@ from the user's own game copy:
 
 The converter GUI provides Steam auto-detection, folder picker, validation status, a single Convert button, Clean
 Rebuild, progress/log panel, Launch Game and Reveal App. The converted app defaults to Native Metal 4; the
-converter's Launch Game renderer choice can test the explicit Vulkan/KosmicKrisp fallback.
+converter's Launch Game renderer choice can test the explicit Vulkan/KosmicKrisp fallback. Workspace, framework,
+Python/translator, compiler-include and packaging paths are quoted throughout the profile makefiles and scripts,
+so the default `~/Library/Application Support/MacTech8/Converter` workspace, custom `--work` directories and game
+folders whose paths contain spaces are supported.

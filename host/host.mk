@@ -42,22 +42,22 @@ HOST_SDL3_PIECES = $(filter-out $(HOST_KEEP_NATIVE),timer display audio clipboar
 HOST_SDL3_OBJ    = $(filter $(HOST_SDL3_PIECES:%=$(BUILD)/host/%.o),$(HOST_OBJ))
 # a rule for these objects by name, which make takes before the native pattern rules below
 $(HOST_SDL3_OBJ): $(BUILD)/host/%.o: $(FW)/host/sdl3/%.c $(HOST_HDR)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $< -o $@
+	@mkdir -p "$(dir $@)"
+	$(CC) $(CFLAGS) -c "$<" -o "$@"
 endif
 
 $(BUILD)/host/%.o: $(FW)/host/$(HOST_NATIVE)/%.c $(HOST_HDR)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $< -o $@
+	@mkdir -p "$(dir $@)"
+	$(CC) $(CFLAGS) -c "$<" -o "$@"
 $(BUILD)/host/%.o: $(FW)/host/$(HOST_NATIVE)/%.m $(HOST_HDR)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -fobjc-arc -c $< -o $@
+	@mkdir -p "$(dir $@)"
+	$(CC) $(CFLAGS) -fobjc-arc -c "$<" -o "$@"
 ifeq ($(HOST_NATIVE),ios)
 # a piece host/ios/ doesn't have: the macOS file (make tries the rules above first)
 $(BUILD)/host/%.o: $(FW)/host/macos/%.c $(HOST_HDR)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $< -o $@
+	@mkdir -p "$(dir $@)"
+	$(CC) $(CFLAGS) -c "$<" -o "$@"
 $(BUILD)/host/%.o: $(FW)/host/macos/%.m $(HOST_HDR)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -fobjc-arc -c $< -o $@
+	@mkdir -p "$(dir $@)"
+	$(CC) $(CFLAGS) -fobjc-arc -c "$<" -o "$@"
 endif

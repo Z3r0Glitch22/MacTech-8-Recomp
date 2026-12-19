@@ -13,4 +13,5 @@ The DMG checksum is in MacTech8Converter-1.0.2-arm64.dmg.sha256. Verify with:
   shasum -a 256 MacTech8Converter-1.0.2-arm64.dmg
 
 No game installation files are included in the DMG. The converter only reads your local installation and
-writes generated code/app output under ~/Library/Application Support/MacTech8/Converter.
+writes generated code/app output under ~/Library/Application Support/MacTech8/Converter. Paths containing spaces
+(including the default workspace and Steam's Application Support game folder) are supported.

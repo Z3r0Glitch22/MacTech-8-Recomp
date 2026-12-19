@@ -41,9 +41,9 @@ Command-line conversion (same bundled engine as the app)
 
 Files created
 -------------
-The converter keeps its build workspace under ~/Library/Application Support/MacTech8/Converter. Generated
-game code, compiled objects, captured shaders and the converted app stay on your Mac and are never committed
-to the repository.
+The converter keeps its build workspace under ~/Library/Application Support/MacTech8/Converter. Workspace paths
+and game folder paths may contain spaces. Generated game code, compiled objects, captured shaders and the
+converted app stay on your Mac and are never committed to the repository.
 
 Troubleshooting
 ---------------

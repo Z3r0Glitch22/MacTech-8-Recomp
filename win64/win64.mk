@@ -44,7 +44,7 @@ W64       = $(FW)/win64
 include $(FW)/host/platform.mk
 
 # -I$(FW): the host layer's headers, included as "host/time.h"...
-FW_INC     = -I$(W64)/runtime -I$(FW) -I$(FW)/third_party/vulkan/include
+FW_INC     = -I"$(W64)/runtime" -I"$(FW)" -I"$(FW)/third_party/vulkan/include"
 WARN       = -Wno-unused-variable -Wno-unused-but-set-variable -Wno-unused-label
 CFLAGS    ?= -O1 -g $(TARGET_FLAGS) $(WARN) $(FW_INC)
 CFLAGS    += $(EXTRA_CFLAGS)
@@ -52,7 +52,7 @@ CFLAGS    += $(EXTRA_CFLAGS)
 # Conditional jumps come out as `if ((sf==of))` (the condition table keeps each condition parenthesized for use
 # inside other expressions); clang flags every one with -Wparentheses-equality, about 20,000 lines per build.
 GEN_WARN   = $(WARN) -Wno-parentheses-equality
-GEN_CFLAGS ?= -O2 -g $(TARGET_FLAGS) $(GEN_WARN) -I$(W64)/runtime
+GEN_CFLAGS ?= -O2 -g $(TARGET_FLAGS) $(GEN_WARN) -I"$(W64)/runtime"
 GEN_CFLAGS += $(EXTRA_GEN_CFLAGS)
 
 # ---- profile-guided optimization ----
@@ -75,7 +75,7 @@ endif
 pgo-merge:
 	xcrun llvm-profdata merge -o "$(PGO_DATA)" "$(PGO_DIR)"/*.profraw
 
-TRANSLATE ?= $(PYTHON) $(W64)/tools/recomp64.py
+TRANSLATE ?= "$(PYTHON)" "$(W64)/tools/recomp64.py"
 # RECOMP_IR=1: translate through the shared IR (tools/ir) the instructions it covers, in the game and its DLLs; off
 # by default while it grows
 RECOMP_IR ?= 0
@@ -94,21 +94,21 @@ LIVE_REGS_OPTS = $(if $(filter 1,$(RECOMP_LIVE_REGS)),--live-registers)
 # PLAIN_MEMORY=file: functions whose loads and stores go without x86's memory order, one address a line. Only for code
 # that works on memory no other thread touches meanwhile, such as a decompressor's inner loops; none by default
 PLAIN_MEMORY ?=
-PLAIN_MEMORY_OPTS = $(if $(PLAIN_MEMORY),--plain-memory $(PLAIN_MEMORY))
-TRANSLATE_OPTS = $(if $(NATIVE),--native $(NATIVE)) $(if $(PATCHES),--patches $(PATCHES)) $(IR_OPTS) \
+PLAIN_MEMORY_OPTS = $(if $(PLAIN_MEMORY),--plain-memory "$(PLAIN_MEMORY)")
+TRANSLATE_OPTS = $(if $(NATIVE),--native "$(NATIVE)") $(if $(PATCHES),--patches "$(PATCHES)") $(IR_OPTS) \
                  $(CARRY_FLAGS_OPTS) $(AVX_OPTS) $(LIVE_REGS_OPTS) $(PLAIN_MEMORY_OPTS)
 
 # ---- translation of the game executable ----
 gen:
-	$(TRANSLATE) $(GAME_EXE) $(GEN_DIR) $(TRANSLATE_OPTS)
+	$(TRANSLATE) "$(GAME_EXE)" "$(GEN_DIR)" $(TRANSLATE_OPTS)
 
 GEN_SRC = $(sort $(wildcard $(GEN_DIR)/code_*.c)) $(GEN_DIR)/tables.c
 GEN_OBJ = $(patsubst %.c,$(BUILD)/%.o,$(GEN_SRC))
 $(BUILD)/$(GEN_DIR)/%.o: $(GEN_DIR)/%.c $(W64)/runtime/cpu.h $(W64)/runtime/tables.h
-	@mkdir -p $(dir $@)
-	$(CC) $(GEN_CFLAGS) -c $< -o $@
+	@mkdir -p "$(dir $@)"
+	$(CC) $(GEN_CFLAGS) -c "$<" -o "$@"
 $(BUILD)/libgame.a: $(GEN_OBJ)
-	rm -f $@; ar rcs $@ $^
+	rm -f "$@"; ar rcs "$@" $^
 
 # ---- runtime ----
 FW_RT_C = rt.c teb.c kernel32.c handles.c files.c vulkan.c display.c window.c bcrypt.c input.c xaudio2.c pdh.c \
@@ -120,8 +120,8 @@ FW_RT_C = rt.c teb.c kernel32.c handles.c files.c vulkan.c display.c window.c bc
 OPENSSL ?= $(firstword $(wildcard /opt/homebrew/opt/openssl@3 /usr/local/opt/openssl@3))
 # Homebrew's libraries are built for macOS only
 ifneq ($(if $(PLATFORM_IS_IOS),,$(wildcard $(OPENSSL)/lib/libcrypto.a)),)
-OPENSSL_CFLAGS = -DRT_OPENSSL -I$(OPENSSL)/include
-OPENSSL_LIBS   = $(OPENSSL)/lib/libssl.a $(OPENSSL)/lib/libcrypto.a
+OPENSSL_CFLAGS = -DRT_OPENSSL -I"$(OPENSSL)/include"
+OPENSSL_LIBS   = "$(OPENSSL)/lib/libssl.a" "$(OPENSSL)/lib/libcrypto.a"
 endif
 FW_RT_M = winhttp.m gamepad.m controller_haptics.m gpucapture.m opengl.m hidmouse.m
 ifeq ($(PLATFORM_IS_IOS),1)
@@ -161,16 +161,16 @@ FW_HDR  = $(wildcard $(W64)/runtime/*.h) $(wildcard $(W64)/runtime/native/*.h) \
           $(wildcard $(W64)/runtime/native/renderer/*.h) $(HOST_HDR)
 
 $(BUILD)/fw/%.o: $(W64)/runtime/%.c $(FW_HDR)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $< -o $@
+	@mkdir -p "$(dir $@)"
+	$(CC) $(CFLAGS) -c "$<" -o "$@"
 $(BUILD)/fw/crypt32.o $(BUILD)/fw/schannel.o: CFLAGS += $(OPENSSL_CFLAGS)
 $(BUILD)/fw/%.o: $(W64)/runtime/%.m $(FW_HDR)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -fobjc-arc -c $< -o $@
+	@mkdir -p "$(dir $@)"
+	$(CC) $(CFLAGS) -fobjc-arc -c "$<" -o "$@"
 $(BUILD)/fw/native/renderer/MT8NativePlatform.o: CFLAGS += -Wno-unguarded-availability-new
 $(BUILD)/game/%.o: %.c $(FW_HDR)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $< -o $@
+	@mkdir -p "$(dir $@)"
+	$(CC) $(CFLAGS) -c "$<" -o "$@"
 
 # The guest image range is reserved inside the executable as zero-fill segments (rt.c): the exe at its
 # preferred base 0x140000000, translated DLLs at 0x160000000 (rebased: 0x180000000 is the arm64 shared cache's range).
@@ -190,9 +190,9 @@ LDFLAGS ?= $(TARGET_FLAGS) -Wl,-export_dynamic \
 endif
 
 $(BUILD)/boot: $(BUILD)/libgame.a $(EXTRA_LIBS) $(EXTRA_LIBS_FORCE) $(RT_OBJ) $(GAME_OBJ) $(BUILD)/fw/boot.o $(W64)/runtime/boot-Info.plist
-	$(CC) $(LDFLAGS) $(PGO_LDFLAGS) -Wl,-sectcreate,__TEXT,__info_plist,$(W64)/runtime/boot-Info.plist $(BUILD)/fw/boot.o $(RT_OBJ) $(GAME_OBJ) \
-	    $(BUILD)/libgame.a $(EXTRA_LIBS) $(foreach l,$(EXTRA_LIBS_FORCE),-Wl,-force_load,$(l)) $(HOST_LIBS) \
-	    $(OPENSSL_LIBS) -o $@
+	$(CC) $(LDFLAGS) $(PGO_LDFLAGS) "-Wl,-sectcreate,__TEXT,__info_plist,$(W64)/runtime/boot-Info.plist" "$(BUILD)/fw/boot.o" $(RT_OBJ) $(GAME_OBJ) \
+	    "$(BUILD)/libgame.a" $(EXTRA_LIBS) $(foreach l,$(EXTRA_LIBS_FORCE),"-Wl,-force_load,$(l)") $(HOST_LIBS) \
+	    $(OPENSSL_LIBS) -o "$@"
 boot: $(BUILD)/boot
 # the runtime alone (no translated game): a quick compile check
 runtime: $(RT_OBJ) $(GAME_OBJ) $(BUILD)/fw/boot.o
@@ -212,37 +212,37 @@ IOS_TOUCH_CONTROLS ?=
 # KosmicKrisp for iOS, when `make kosmickrisp PLATFORM=ios` has staged it: the driver in the app's Frameworks, its
 # licence beside the binary
 IOS_KOSMICKRISP = $(wildcard $(BUILD)/kosmickrisp/libvulkan_kosmickrisp.dylib)
-IOS_KOSMICKRISP_FLAGS = $(if $(IOS_KOSMICKRISP),--lib $(IOS_KOSMICKRISP) \
-                        --resource $(BUILD)/kosmickrisp/LICENSE-mesa.rst \
-                        --resource $(BUILD)/kosmickrisp/THIRD_PARTY.txt)
+IOS_KOSMICKRISP_FLAGS = $(if $(IOS_KOSMICKRISP),--lib "$(IOS_KOSMICKRISP)" \
+                        --resource "$(BUILD)/kosmickrisp/LICENSE-mesa.rst" \
+                        --resource "$(BUILD)/kosmickrisp/THIRD_PARTY.txt")
 app: $(BUILD)/boot
-	$(PYTHON) $(FW)/tools/make_ios_app.py $(BUILD)/boot "$(BUILD)/$(APP_FILE).app" --name "$(APP_NAME)" \
-	    --display-name "$(APP_DISPLAY)" --bundle-id $(BUNDLE_ID) --platform $(PLATFORM) --min-ios $(IOS_MIN) \
+	"$(PYTHON)" "$(FW)/tools/make_ios_app.py" "$(BUILD)/boot" "$(BUILD)/$(APP_FILE).app" --name "$(APP_NAME)" \
+	    --display-name "$(APP_DISPLAY)" --bundle-id "$(BUNDLE_ID)" --platform "$(PLATFORM)" --min-ios "$(IOS_MIN)" \
 	    $(if $(IOS_SIGN),--sign "$(IOS_SIGN)") $(if $(IOS_PROFILE),--profile "$(IOS_PROFILE)") \
 	    $(if $(IOS_ENTITLEMENTS),--entitlements "$(IOS_ENTITLEMENTS)") \
-	    $(if $(IOS_ICON),--icon "$(IOS_ICON)",--icon-from-exe $(GAME_EXE)) $(IOS_KOSMICKRISP_FLAGS) \
+	    $(if $(IOS_ICON),--icon "$(IOS_ICON)",--icon-from-exe "$(GAME_EXE)") $(IOS_KOSMICKRISP_FLAGS) \
 	    $(if $(IOS_TOUCH_CONTROLS),--touch-controls) $(IOS_APP_FLAGS)
 else
 app: $(BUILD)/boot
-	$(PYTHON) $(FW)/tools/make_app.py $(BUILD)/boot $(GAME_EXE) "$(BUILD)/$(APP_FILE).app" --name "$(APP_NAME)" \
+	"$(PYTHON)" "$(FW)/tools/make_app.py" "$(BUILD)/boot" "$(GAME_EXE)" "$(BUILD)/$(APP_FILE).app" --name "$(APP_NAME)" \
 	    --display-name "$(APP_DISPLAY)" \
-	    --bundle-id $(BUNDLE_ID) --category $(APP_CATEGORY) $(APP_FLAGS)
+	    --bundle-id "$(BUNDLE_ID)" --category "$(APP_CATEGORY)" $(APP_FLAGS)
 endif
 
 # ---- Vulkan thunks (generated from the Vulkan headers) ----
 $(W64)/runtime/vk_thunks.h: $(W64)/tools/gen_vk.py $(FW)/third_party/vulkan/include/vulkan/vulkan_core.h
-	$(PYTHON) $(W64)/tools/gen_vk.py $(FW)/third_party/vulkan/include/vulkan/vulkan_core.h $@
+	"$(PYTHON)" "$(W64)/tools/gen_vk.py" "$(FW)/third_party/vulkan/include/vulkan/vulkan_core.h" "$@"
 $(BUILD)/fw/vulkan.o: $(W64)/runtime/vk_thunks.h
 
 # ---- OpenGL thunks (generated from the macOS SDK's OpenGL/gl3.h) ----
 GL3_H = $(shell xcrun --show-sdk-path)/System/Library/Frameworks/OpenGL.framework/Headers/gl3.h
 $(W64)/runtime/gl_thunks.h: $(W64)/tools/gen_gl.py
-	$(PYTHON) $(W64)/tools/gen_gl.py "$(GL3_H)" $@
+	"$(PYTHON)" "$(W64)/tools/gen_gl.py" "$(GL3_H)" "$@"
 $(BUILD)/fw/opengl.o: $(W64)/runtime/gl_thunks.h
 
 # ---- instruction fuzzer: every instruction form the exe uses, translated vs. original x86 (under Rosetta) ----
 fuzz:
-	$(PYTHON) $(W64)/tests/insn_fuzz.py $(GAME_EXE) --trials 96
+	"$(PYTHON)" "$(W64)/tests/insn_fuzz.py" "$(GAME_EXE)" --trials 96
 
 include $(FW)/kosmickrisp/kosmickrisp.mk
 
@@ -255,14 +255,14 @@ DXMT_HEADERS = $(DXMT_DIR)/include/native
 $(DXMT_STAGE)/VERSION:
 	$(MAKE) dxmt
 $(BUILD)/fw/optional/d3d11_thunks.h: $(W64)/tools/gen_d3d11.py $(DXMT_STAGE)/VERSION
-	@mkdir -p $(dir $@)
-	$(PYTHON) $(W64)/tools/gen_d3d11.py $(DXMT_HEADERS)/directx $@
+	@mkdir -p "$(dir $@)"
+	"$(PYTHON)" "$(W64)/tools/gen_d3d11.py" "$(DXMT_HEADERS)/directx" "$@"
 $(BUILD)/fw/optional/d3d11_dxmt.o: $(BUILD)/fw/optional/d3d11_thunks.h
 $(BUILD)/fw/optional/d3d11_dxmt.o: CFLAGS += -I$(BUILD)/fw/optional -isystem $(DXMT_HEADERS)/windows \
                                              -isystem $(DXMT_HEADERS)/directx
 
 clean:
-	rm -rf $(BUILD)
+	rm -rf "$(BUILD)"
 
 .PHONY: gen boot runtime app fuzz kosmickrisp clean pgo-merge
 
@@ -275,14 +275,14 @@ clean:
 #   EXTRA_LIBS_FORCE += $(BUILD)/libbink2w64.a
 define MODULE_RULES
 gen-$(1):
-	$$(TRANSLATE) $(2) $(3) --module $(1) $(4) $$(IR_OPTS) $$(CARRY_FLAGS_OPTS) $$(AVX_OPTS)
+	$$(TRANSLATE) "$(2)" "$(3)" --module "$(1)" $(4) $$(IR_OPTS) $$(CARRY_FLAGS_OPTS) $$(AVX_OPTS)
 $(1)_SRC = $$(sort $$(wildcard $(3)/code_*.c)) $(3)/tables.c
 $(1)_OBJ = $$(patsubst %.c,$$(BUILD)/%.o,$$($(1)_SRC))
 $$(BUILD)/$(3)/%.o: $(3)/%.c $$(W64)/runtime/cpu.h $$(W64)/runtime/tables.h
-	@mkdir -p $$(dir $$@)
-	$$(CC) $$(GEN_CFLAGS) $(5) -c $$< -o $$@
+	@mkdir -p "$$(dir $$@)"
+	$$(CC) $$(GEN_CFLAGS) $(5) -c "$$<" -o "$$@"
 $$(BUILD)/lib$(1).a: $$($(1)_OBJ)
-	rm -f $$@; ar rcs $$@ $$^
+	rm -f "$$@"; ar rcs "$$@" $$^
 .PHONY: gen-$(1)
 endef
 
@@ -293,7 +293,7 @@ endef
 MODULE_EXE ?= $(GAME_EXE)
 define MODULE_FROM_GAME
 orig_$(1).dll:
-	ln -sf "$$$$(dirname "$$$$(readlink $$(MODULE_EXE) || echo $$(MODULE_EXE))")/$$($(1)_FILE)" $$@
+	ln -sf "$$$$(dirname "$$$$(readlink "$(MODULE_EXE)" 2>/dev/null || echo "$(MODULE_EXE)")")/$$($(1)_FILE)" "$$@"
 gen-$(1): orig_$(1).dll
 endef
 $(foreach module,$(MODULES),$(eval $(call MODULE_FROM_GAME,$(module))))
