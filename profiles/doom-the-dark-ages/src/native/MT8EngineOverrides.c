@@ -3,6 +3,7 @@
  * wrappers, which bracket the original hub body with thread-local native capture-
  * context entry/exit. See MT8NativeEngine.c. */
 #include "rt.h"
+#include <stdio.h>
 #include <string.h>
 #include <stdatomic.h>
 #include <mach/mach.h>
@@ -61,21 +62,45 @@ static int mt8_addr_readable(uint64_t p, uint64_t len) {
     return (p >= ra && p + len <= ra + rs) ? 1 : 0;
 }
 
+/* Fault-safe guest memory helpers: the decl scan runs while engine worker threads keep
+ * mutating heap regions, so never dereference guess pointers directly. mach_vm_read_overwrite
+ * copies mapped bytes and fails cleanly instead of raising SIGBUS/SIGSEGV. */
+static size_t mt8_safe_read(uint64_t addr, void *out, size_t len) {
+    if (!out || !len || addr < 0x10000 || addr > 0x7fffffffffffULL) return 0;
+    uint8_t *dst = (uint8_t *)out;
+    size_t done = 0;
+    while (done < len) {
+        uint64_t cur = addr + done;
+        size_t pageRem = (size_t)(0x1000 - (cur & 0xfffULL));
+        size_t chunk = len - done;
+        if (chunk > pageRem) chunk = pageRem;
+        mach_vm_size_t got = 0;
+        kern_return_t kr = mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)cur, (mach_vm_size_t)chunk,
+                                                  (mach_vm_address_t)(uintptr_t)(dst + done), &got);
+        if (kr != KERN_SUCCESS || got == 0) break;
+        done += (size_t)got;
+        if (got < chunk) break;
+    }
+    return done;
+}
+
+static int mt8_safe_write64(uint64_t addr, uint64_t val) {
+    if (addr < 0x10000 || addr > 0x7fffffffffffULL) return 0;
+    kern_return_t kr = mach_vm_write(mach_task_self(), (mach_vm_address_t)addr, (vm_offset_t)(uintptr_t)&val, (mach_msg_type_number_t)sizeof val);
+    return kr == KERN_SUCCESS ? 1 : 0;
+}
+
 static int mt8_read_cstr(uint64_t p, char *out, size_t cap) {
-    if (!p || cap < 2 || p < 0x10000 || p > 0x7fffffffffffULL) return 0;
-    mach_vm_address_t ra = (mach_vm_address_t)p; mach_vm_size_t rs = 0;
-    vm_region_basic_info_data_64_t info; mach_port_t obj = MACH_PORT_NULL;
-    mach_msg_type_number_t ic = VM_REGION_BASIC_INFO_COUNT_64;
-    if (mach_vm_region(mach_task_self(), &ra, &rs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &ic, &obj) != KERN_SUCCESS || !rs) return 0;
-    if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
-    if (p < ra || p >= ra + rs) return 0;
-    uint64_t avail = (uint64_t)(ra + rs - p);
-    uint64_t lim = avail < (uint64_t)(cap - 1) ? avail : (uint64_t)(cap - 1);
-    const char *s = (const char *)(uintptr_t)p;
-    const char *nul = (const char *)memchr(s, 0, (size_t)lim);
+    if (!out || cap < 2 || p < 0x10000 || p > 0x7fffffffffffULL) return 0;
+    size_t maxlen = cap - 1;
+    if (maxlen > 255) maxlen = 255;
+    char tmp[256];
+    size_t got = mt8_safe_read(p, tmp, maxlen);
+    if (!got) return 0;
+    void *nul = memchr(tmp, 0, got);
     if (!nul) return 0;
-    size_t n = (size_t)(nul - s);
-    memcpy(out, s, n); out[n] = 0;
+    size_t n = (size_t)((char *)nul - tmp);
+    memcpy(out, tmp, n); out[n] = 0;
     return 1;
 }
 
@@ -102,24 +127,20 @@ static const char *mt8_upscaler_label_for_decl(const char *name) {
 
 static int mt8_decl_set_label(uint64_t decl, const char *label) {
     if (!decl || decl < 0x10000 || !label) return 0;
-    if (!mt8_addr_readable(decl + 0x98, 8)) return 0;
-    uint64_t list = rd64(decl + 0x98);
-    if (!mt8_addr_readable(list, 0x18)) return 0;
+    uint64_t list = 0;
+    if (mt8_safe_read(decl + 0x98, &list, 8) != 8 || !list) return 0;
     int nentry = 0;
     for (int k = 0; k < 32; k++) {
-        uint64_t entry = list + (uint64_t)k * 0x18;
-        if (!mt8_addr_readable(entry, 0x10)) break;
-        uint64_t arr = rd64(entry);
-        uint64_t cntcap = rd64(entry + 8);
+        uint64_t entry[2] = { 0, 0 };
+        if (mt8_safe_read(list + (uint64_t)k * 0x18, entry, 16) != 16) break;
+        uint64_t arr = entry[0], cntcap = entry[1];
         uint32_t cnt = (uint32_t)cntcap;
-        if (!arr || !mt8_addr_readable(arr, 8)) break;
-        if (cnt == 0 || cnt > 16) break;
+        if (!arr || cnt == 0 || cnt > 16) break;
         int any = 0;
         for (uint32_t c = 0; c < cnt && c < 8; c++) {
-            uint64_t sp = rd64(arr + (uint64_t)c * 8);
-            if (!sp || !mt8_addr_readable(sp, 1)) continue;
-            wr64(arr + (uint64_t)c * 8, (uint64_t)(uintptr_t)label);
-            any = 1;
+            uint64_t sp = 0;
+            if (mt8_safe_read(arr + (uint64_t)c * 8, &sp, 8) != 8 || !sp) continue;
+            if (mt8_safe_write64(arr + (uint64_t)c * 8, (uint64_t)(uintptr_t)label)) any = 1;
         }
         if (!any) break;
         nentry++;
@@ -127,17 +148,8 @@ static int mt8_decl_set_label(uint64_t decl, const char *label) {
     return nentry;
 }
 
-static const uint8_t *mt8_memmem8(const uint8_t *hay, size_t hn, const uint8_t *needle) {
-    if (hn < 8) return NULL;
-    const uint8_t *p = hay, *end = hay + hn - 7;
-    uint8_t first = needle[0];
-    while (p < end) {
-        const uint8_t *q = (const uint8_t *)memchr(p, first, (size_t)(end - p));
-        if (!q) return NULL;
-        if (q[7] == needle[7] && memcmp(q, needle, 8) == 0) return q;
-        p = q + 1;
-    }
-    return NULL;
+static uint64_t mt8_load64_le(const uint8_t *p) {
+    uint64_t v; memcpy(&v, p, 8); return v;
 }
 
 static void mt8_decl_patch_all_once(void) {
@@ -145,9 +157,11 @@ static void mt8_decl_patch_all_once(void) {
     if (done) return;
     done = 1;
     const uint64_t declVt = 0x143438cd8ULL;
-    const uint8_t vtBytes[8] = { 0xd8, 0x8c, 0x34, 0x43, 0x01, 0x00, 0x00, 0x00 };
+    const size_t CHUNK = 1u << 20;
+    uint8_t *buf = (uint8_t *)malloc(CHUNK + 0x200);
+    if (!buf) return;
     mach_vm_address_t addr = 0x10000;
-    uint64_t bigBytes = 0, patched = 0;
+    unsigned long patched = 0, scannedRegions = 0;
     for (int guard = 0; guard < 500000; guard++) {
         mach_vm_address_t rs = 0; vm_region_basic_info_data_64_t info; mach_port_t obj = MACH_PORT_NULL;
         mach_msg_type_number_t ic = VM_REGION_BASIC_INFO_COUNT_64;
@@ -155,40 +169,50 @@ static void mt8_decl_patch_all_once(void) {
         if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
         if (kr != KERN_SUCCESS || !rs) break;
         mach_vm_address_t next = addr + rs;
-        if ((info.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE) && rs >= 0x10000) {
-            if (rs <= 0x4000000ULL) {
-                uint64_t start = ((uint64_t)addr + 0xf) & ~0xfULL, end = (uint64_t)addr + rs;
-                for (uint64_t cand = start; cand + 0xa0 <= end; cand += 0x10) {
-                    if (rd64(cand) != declVt) continue;
-                    char name[160];
-                    if (!mt8_read_cstr(rd64(cand + 8), name, sizeof name)) continue;
-                    const char *rep = mt8_upscaler_label_for_decl(name);
-                    if (rep && mt8_decl_set_label(cand, rep) > 0) patched++;
+        if ((info.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE) && rs >= 0x10000 && rs <= 0x80000000ULL) {
+            scannedRegions++;
+            uint64_t pos = (uint64_t)addr, end = (uint64_t)addr + rs;
+            while (pos + 0xb0 <= end) {
+                size_t remain = (size_t)(end - pos);
+                size_t want = remain < CHUNK + 0x200 ? remain : CHUNK + 0x200;
+                mach_vm_size_t got = 0;
+                kern_return_t rkr = mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)pos, (mach_vm_size_t)want,
+                                                           (mach_vm_address_t)(uintptr_t)buf, &got);
+                if (rkr != KERN_SUCCESS || got < 0xb0) {
+                    size_t adv = got ? (size_t)got : (remain < 0x1000 ? remain : 0x1000);
+                    if (adv < 0x1000) adv = remain < 0x1000 ? remain : 0x1000;
+                    if (adv == 0) break;
+                    pos += adv;
+                    continue;
                 }
-            } else if (rs <= 0x80000000ULL && bigBytes + rs <= 0x280000000ULL) {
-                bigBytes += rs;
-                const uint8_t *cur = (const uint8_t *)(uintptr_t)addr;
-                size_t remain = (size_t)rs;
-                while (remain >= 0xb0) {
-                    const uint8_t *hit = mt8_memmem8(cur, remain, vtBytes);
-                    if (!hit) break;
-                    uint64_t cand = (uint64_t)(uintptr_t)hit;
-                    if ((cand & 0xf) == 0) {
-                        char name[160];
-                        if (mt8_read_cstr(rd64(cand + 8), name, sizeof name)) {
-                            const char *rep = mt8_upscaler_label_for_decl(name);
-                            if (rep && mt8_decl_set_label(cand, rep) > 0) patched++;
-                        }
-                    }
-                    size_t adv = (size_t)(hit - cur) + 1;
-                    cur += adv; remain -= adv;
+                size_t g = (size_t)got;
+                size_t scanMax = g > CHUNK ? CHUNK : g;
+                size_t startOff = (size_t)((0x10 - (pos & 0xfULL)) & 0xfULL);
+                for (size_t off = startOff; off < scanMax && off + 0xb0 <= g; off += 0x10) {
+                    if (mt8_load64_le(buf + off) != declVt) continue;
+                    uint64_t cand = pos + (uint64_t)off;
+                    uint64_t namep = 0;
+                    if (mt8_safe_read(cand + 8, &namep, 8) != 8 || !namep) continue;
+                    char name[160];
+                    if (!mt8_read_cstr(namep, name, sizeof name)) continue;
+                    const char *rep = mt8_upscaler_label_for_decl(name);
+                    if (!rep) continue;
+                    if (mt8_decl_set_label(cand, rep) > 0) patched++;
+                }
+                if (g < want) {
+                    pos += g;
+                    pos = (pos + 0xfffULL) & ~0xfffULL;
+                } else {
+                    pos += scanMax > 0 ? scanMax : g;
+                    if (g <= scanMax) pos = end;
                 }
             }
         }
         if (next <= addr) break;
         addr = next;
     }
-    if (patched) fprintf(stderr, "[MT8-UI] Apple MetalFX settings labels applied (%llu decls)\n", (unsigned long long)patched);
+    free(buf);
+    if (patched) fprintf(stderr, "[MT8-UI] Apple MetalFX settings labels applied (%lu decls, %lu regions)\n", patched, scannedRegions);
 }
 
 /* Localized-string fallback by 32-bit handle hash (h = h * 0x1f + byte, seed 0x5bd1e995). */
@@ -404,7 +428,17 @@ void F_140c4c3e0(CPU *c) {
     uint32_t stored_up = (uint32_t)rd32(settings + 0x3a8);
     int marker = mt8_marker_present();
     uint32_t eng_up = stored_up;
-    if (marker) {
+    /* Diagnostic launch override: MT8_FORCE_UPSCALER=1 boots Native rendering (TAA, no
+     * MetalFX) and MT8_FORCE_UPSCALER=3 boots Apple MetalFX, without changing the stored
+     * profile value. Unset keeps the normal persisted-selection behavior below. */
+    const char *force_up_env = getenv("MT8_FORCE_UPSCALER");
+    if (force_up_env && *force_up_env) {
+        if (strcmp(force_up_env, "1") == 0 || strcmp(force_up_env, "native") == 0) {
+            eng_up = 1u;
+        } else if (strcmp(force_up_env, "3") == 0 || strcmp(force_up_env, "metalfx") == 0) {
+            eng_up = 3u;
+        }
+    } else if (marker) {
         if (stored_up != 1u && stored_up != 3u) eng_up = 3u;
     } else if (stored_up == 1u) {
         if (atomic_load(&g_mt8UserPickedNative)) {
@@ -464,3 +498,4 @@ void F_140b18b00(CPU *c) { mt8_orig_F_140b18b00(c); }
  * UI binding is validated, and the row stays greyed out on this platform. */
 extern void mt8_orig_F_141d4bab0(CPU *c);
 void F_141d4bab0(CPU *c) { mt8_orig_F_141d4bab0(c); }
+

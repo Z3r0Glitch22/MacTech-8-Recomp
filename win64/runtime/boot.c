@@ -568,14 +568,28 @@ int main(int argc, char **argv) {
             game_argv[game_argc++] = argv[i];
         }
     }
-    if (rt_game.extra_args) {   // arguments the game always gets (game.c), after the user's
+    if (rt_game.extra_args) {   // default arguments (game.c), after the user's; a +option the user already set wins
         int extra_count = 0;
         while (rt_game.extra_args[extra_count])
             extra_count++;
+        int supplied_argc = game_argc; /* scan only the user's original arguments; game_argc grows below */
         char **with_extras = calloc((size_t)(game_argc + extra_count + 1), sizeof *with_extras);
         memcpy(with_extras, game_argv, (size_t)game_argc * sizeof *with_extras);
-        for (int i = 0; i < extra_count; i++)
-            with_extras[game_argc++] = (char *)rt_game.extra_args[i];
+        for (int i = 0; i < extra_count; i++) {
+            const char *arg = rt_game.extra_args[i];
+            if (!arg) continue;
+            if (arg[0] == '+') {
+                int user_set = 0;
+                for (int k = 0; k < supplied_argc; k++)
+                    if (game_argv[k] && !strcmp(game_argv[k], arg)) { user_set = 1; break; }
+                if (user_set) {
+                    if (i + 1 < extra_count && rt_game.extra_args[i + 1][0] != '+')
+                        i++;
+                    continue;
+                }
+            }
+            with_extras[game_argc++] = (char *)arg;
+        }
         game_argv = with_extras;
     }
     rt_log("[boot] game folder %s\n", dir);

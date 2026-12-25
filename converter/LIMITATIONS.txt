@@ -1,58 +1,58 @@
-Known limitations (1.0.2 Hotfix)
-=================================
-- This is a prerelease hotfix for the experimental beta, not a stable release.
+Known limitations (1.4)
+=======================
+- This is a prerelease for the experimental beta, not a stable release.
 - Signing: the converter app and the app it produces are ad-hoc signed only. No Apple Developer ID signing or
   notarization is configured; Gatekeeper may require right-click > Open or Open Anyway on first launch.
-- GPU memory-pressure fix: 1.0.2 adds automatic cold-BLAS compaction (compacted-size query + copyAndCompact into
-  a smaller destination behind the engine's stable token/resource-ID mapping, 128 MB in-flight cap) and an
-  emergency pressure governor tier (>=85% working set, available memory <768 MB, or swap >2560 MB: idle command
-  cache keep=8 and forced ICB epoch re-pack on entry). Recoverable queue timeouts also advance the ICB epoch.
-  This targets the round-8 memory growth (live AS ~9.5 GB + ICB ~1.53 GB pushing allocation to 19.36 GB against
-  the 19.07 GB working set, then nine consecutive timeouts). Round-9/15 validation caught and fixed a job-kind bug
-  and a token sweep enumeration bug, then added a cold-sweep query pass for BLAS that settle after loading.
-  Post-fix validation shows live ASCOMPACT swaps and active sweeps, but live heavy-scene testing still reaches
-  ~18-19 GB Metal allocation and recoverable queue timeouts can still occur; compaction is active yet does not
-  yet eliminate all working-set pressure. Further memory tuning/replay remains pending. Set MT8_AS_COMPACT=0 to
-  disable compaction for diagnostics;
-  MT8_AS_COMPACT_MB=16..512 changes the in-flight destination cap (default 128 MB). Logs report ASCOMPACT swaps,
-  ascomp_swaps/ascomp_saved_mb/ascomp_inflight_mb, GPUTIMEOUT, MEMGOV-CRIT/MEMGOV-EMERG and (only after 8
-  consecutive failed commits) GPUFAULT.
-- Controller haptics: the 8BitDo Ultimate 2 Wireless raw HID backend and the event/telemetry path have been
-  physically exercised in earlier test rounds (0 haptic errors, gamecontrollerd mean CPU ~0%). The Xbox raw HID
-  backends (Bluetooth PID report 3, USB GIP report 1, Xbox 360 wired packet) are implemented but not yet
-  physically validated; treat them as experimental. Other GameController pads use a guarded finite-pulse
-  CoreHaptics fallback with a gamecontrollerd CPU watchdog. Unsupported controllers keep working for normal
-  input. RT_HAPTICS=off is an explicit kill switch for haptics only.
-- The 8BitDo intensity-scaled hold profile (all nonzero requests drive the active channel at 100%; hold duration
-  35-600 ms scaled by requested intensity; tunable with RT_HAPTICS_8BITDO_HOLD_MIN_MS / MAX_MS / HOLD_MS) has not
-  yet received final user feel confirmation.
-- Renderer backend: Native Metal 4 is the default. The original Vulkan/KosmicKrisp path remains selectable with
-  RT_GRAPHICS=kosmickrisp (or MT8_RENDERER_MODE=historical / MT8_NATIVE_GUEST=0), but the KosmicKrisp driver is not
+- Known crash (Cmd+Shift+5): during long manual sessions, invoking the macOS screen-capture shortcut
+  Cmd+Shift+5 (screencaptureui) triggered a Metal residency-set overflow and abort in an earlier build
+  (IOGPU "Unable to add allocation to set", then SIGABRT in the acceleration-structure copy path). The leak was
+  tracked to heap-backed image textures being added individually to the shared MTLResidencySet and never removed;
+  1.4 switches descriptor/copy/MetalFX residency marking to the owning MTLHeap and retires replaced scaler
+  outputs, and adds a `res_set` count to DIAGMEM. The screen-capture trigger path has not yet been re-validated
+  end-to-end (the local game install was removed before re-testing); avoid Cmd+Shift+5 during long sessions
+  until this is re-checked.
+- Memory/streaming validation: the P18 configured build measured 7,766-7,779 MB Metal high-water across matched
+  full-route runs, 7,736 MB across three checkpoint reloads, and 7,853 MB over a 30-minute soak (wall median
+  43.5 ms; zero faults/timeouts/queue errors/watchdogs). A separate manual session on the pre-release candidate
+  reached 9,963 MB high-water in the heavier hub/shrine save and triggered the residency issue above. The 1.4
+  release build combines the P18 streaming/memory work with the final Steam shim and residency changes but could
+  not be re-soaked after the game installation was removed; treat memory behaviour in heavier content as bounded
+  samples rather than exhaustive full-game coverage.
+- Default streaming pool: capped at 2048 MiB (`+is_poolSizeMin 1024 +is_poolSize 2048`); the 1536 MiB experiment
+  was rejected after a guest abort under sustained churn. User-supplied `+is_poolSize` options are honoured.
+- Native HDR/EDR: implemented for EDR-capable displays (HDR10 ST2084/HLG swapchain formats plus CAEDRMetadata;
+  `MT8_HDR=0` disables it and `MT8_HDR=1` forces the HDR format list). Visual validation across mixed HDR/SDR
+  displays is limited; HDR-disabled SDR remains the safe fallback.
+- MetalFX frame interpolation (frame generation): implemented through `MTL4FXFrameInterpolator` for the Apple
+  MetalFX temporal upscaler path, requested from the settings hub or with `MT8_FRAME_GEN`/`MT8_FG` (off by
+  default). It is experimental; support depends on the upscaler path being active, and validation is limited.
+- Low-latency scheduling (`MT8_LOW_LATENCY`/`MT8_REFLEX`) is optional and off by default; it bounds in-flight
+  batches, swapchain images and display sync. `MT8_LATENCY_STATS` / `[MT8-LL]` report latency statistics.
+- Controller haptics: the 8BitDo Ultimate 2 Wireless raw HID backend is physically validated. Xbox raw HID
+  backends and the new Sony DualSense/DualSense Edge and DualShock 4 raw HID effects-report backends are
+  implemented but not all have been physically validated; treat those backends as experimental. Trackpad haptics
+  are opt-in (`RT_TRACKPAD_HAPTICS=1`, default off; intensity and timing controls in trackpad_haptics.h) and not
+  physically validated. Unsupported controllers keep working for input; `RT_HAPTICS=off` remains a kill switch.
+- Automatic cold-BLAS compaction and the memory-pressure governor remain active from 1.0.2 (compacted-size
+  query + copyAndCompact into a smaller destination behind the engine's stable token/resource-ID mapping,
+  128 MB in-flight cap; emergency governor tier at >=85% working set / low available memory / heavy swap).
+  `MT8_AS_COMPACT=0` disables compaction for diagnostics; `MT8_AS_COMPACT_MB` changes the cap. Live heavy-scene
+  testing previously showed recoverable queue timeouts and allocation above 19 GB before P18 tuning; 1.4 adds
+  bounded ICB budgeting, residency and AS-recycle fixes, but long heavy-scene replay remains bounded.
+- Renderer backend: Native Metal 4 is the default. The Vulkan/KosmicKrisp fallback remains selectable with
+  `MT8_RENDERER_MODE=historical`, `MT8_NATIVE_GUEST=0` or `RT_GRAPHICS=kosmickrisp`; the KosmicKrisp driver is not
   bundled and must be installed separately.
-- Graphics features not included or claimed: native HDR output, variable-rate shading (VRS), settings-menu MetalFX
-  provider controls, and MetalFX frame generation. Rendered frames per second are distinct from display refresh
-  rate; no interpolated/generated frames are produced. The FSR/MetalFX temporal upscaler is the preserved MetalFX
-  path (FSR Balanced was validated when selected in-game; the default profile setting is the engine default).
-- Static BLAS caching: animated/transformed geometry is written by a guest compute shader (shader binding
-  04b909310aa051c0 set 1 binding 3), so conservative BLAS rebuilds are required for correctness. The automatic
-  shader step writes a conservative ssbo.txt marking every buffer binding potentially written; the guest driver
-  refuses to start with static BLAS caching if neither ssbo_writes.txt nor ssbo.txt is present/valid.
-  Refined write tracking (the preserved 585-entry ssbo_writes.txt) can be supplied manually as an optimization.
-- Memory/performance: the preserved checkpoint's memory-stabilization work is included (placement-heap image
-  aliasing, lazy buffers/commands, bounded TLAS aux, completion-safe AS retirement) plus automatic cold-BLAS
-  compaction and the 1.0.2 pressure governor. Heavy scenes can still raise tracked allocation; 24 GB machines
-  have limited headroom and long soak validation remains bounded rather than exhaustive.
-- Validation scope: automated launch, Steam auth/ownership, native Metal 4 rendering, ray tracing, MetalFX
-  upscaling (when selected), gameplay entry from an existing save, autosave writing and multi-minute stability
-  samples were validated for the 1.0.0 rc1 base; the 1.0.2 compaction change is validated by native RT selftest
-  checks and live round-9 user replay in progress. Exhaustive full-game long soak, every level/transition, manual
-  save-slot management and every input device were not exhaustively exercised.
-- Shader generation: conversion runs a local Vulkan capture pass with the bundled MoltenVK strict Metal 4 library
-  and compiles shaders with Xcode's Metal Toolchain (Xcode 26+ may require installing the MetalToolchain component).
-  The historical capture library is a preserved development library and can occasionally crash during startup;
-  the converter retries once automatically. Captured shaders, the extracted Steam DRM payload dump, translated
-  payload C and generated AOT libraries stay local to the user's build workspace and are not distributed.
+- Static BLAS caching remains conservative because animated geometry is written by a guest compute shader
+  (04b909310aa051c0 set 1 binding 3); the automatic shader step writes a conservative ssbo.txt and uses refined
+  ssbo_writes.txt when available.
+- Shader generation: conversion runs a local Vulkan capture pass with the bundled MoltenVK strict Metal 4 capture
+  library and Xcode's Metal Toolchain (Xcode 26+ may need the MetalToolchain component). The historical capture
+  library is a preserved development library and can occasionally crash during startup; the converter retries
+  once automatically. Captured shaders, the extracted Steam DRM payload dump, translated payload C and AOT
+  libraries stay local to the build workspace and are not distributed.
 - Steam: the Steam client must be running and signed in to the account that owns DOOM: The Dark Ages for both
   conversion (payload extraction/ownership check) and gameplay. Online sign-in services are required by the game.
+- Input/controller, every level/transition, manual save-slot management, visual parity across all displays and
+  exhaustive long soak testing have not been exhaustively exercised.
 - Tested on macOS 27.2 / Xcode 27.2 / Apple M4 Pro (24 GB). macOS 26+ and an Apple Silicon GPU with hardware ray
   tracing (M3/M4 family or newer) are required for Native Metal 4.

@@ -6,7 +6,7 @@ DIST="$HERE/dist"
 APP="$DIST/Mac Tech 8 Converter.app"
 [ -d "$APP" ] || { echo "error: build the converter app first: $HERE/build_converter.sh" >&2; exit 1; }
 STAGE="$DIST/dmg-staging"
-VERSION="${1:-1.0.2}"
+VERSION="${1:-1.4}"
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
 ditto "$APP" "$STAGE/Mac Tech 8 Converter.app"
@@ -18,6 +18,6 @@ done
 DMG="$DIST/MacTech8Converter-$VERSION-arm64.dmg"
 rm -f "$DMG"
 hdiutil create -volname "Mac Tech 8 Converter" -srcfolder "$STAGE" -ov -format UDZO -fs HFS+ "$DMG" >/dev/null
-shasum -a 256 "$DMG" > "$DMG.sha256"
+(cd "$DIST" && shasum -a 256 "MacTech8Converter-$VERSION-arm64.dmg" > "MacTech8Converter-$VERSION-arm64.dmg.sha256")
 echo "DMG: $DMG"
 cat "$DMG.sha256"

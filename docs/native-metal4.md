@@ -95,6 +95,44 @@ The renderer now prevents that overcommit without lowering rendering quality:
 - **ICB storage:** chunks still round to 1024-command steps with live MB reporting; pressure trims no longer spam
   logs outside pressure events.
 
+## 1.4 update: native expansion, memory/streaming and Steam/armory fixes
+
+Mac Tech 8 Converter 1.4 publishes the unpushed `native-expansion` work together with the P18 streaming/memory
+work, the version-aware Steam shim fix and the heap-aware residency fix.
+
+- **Native HDR / EDR presentation:** HDR10 ST2084/HLG swapchain color spaces are exposed when the display reports
+  EDR capability, with `CAMetalLayer.wantsExtendedDynamicRangeContent` and `CAEDRMetadata` set for the engine's
+  existing HDR output. `MT8_HDR=0` disables HDR and `MT8_HDR=1` forces the HDR format list on capable hardware.
+- **MetalFX frame interpolation (frame generation):** a native `MTL4FXFrameInterpolator` path feeds depth,
+  motion vectors, jitter and camera data from the FFX temporal upscaler and presents generated mid-frames between
+  rendered frames. It is requested by the settings hub or `MT8_FRAME_GEN`/`MT8_FG` (off by default) and logs
+  rendered vs generated frame rates through `[MT8-FG]`. Treat frame generation as experimental: it is only
+  supported while Apple MetalFX is the active upscaler.
+- **Low-latency scheduling:** `MT8_LOW_LATENCY`/`MT8_REFLEX` (1 = native scheduling, 2/`boost` = boost) bounds
+  in-flight commit batches, swapchain image count and display sync for lower input-to-present latency, with
+  `MT8_LATENCY_STATS` / `[MT8-LL]` telemetry. Off by default.
+- **Expanded controller haptics:** Sony DualSense/DualSense Edge and DualShock 4 raw HID effects-report backends
+  alongside the existing 8BitDo/Xbox/GameController paths, plus opt-in Force Touch trackpad cues driven by the
+  game's vibration stream (`RT_TRACKPAD_HAPTICS=1`, default off; `RT_TRACKPAD_INTENSITY`, `RT_TRACKPAD_TRACE`,
+  `RT_TRACKPAD_STATS_SECONDS`, `RT_TRACKPAD_MIN_INTERVAL_MS`).
+- **P18 streaming and memory work:** default engine sampled-image pooling is capped at 2048 MiB
+  (`+is_poolSizeMin 1024 +is_poolSize 2048`, user `+is_poolSize` overrides take precedence in `boot.c`). The
+  native renderer adds placement-sparse buffers, AS-storage skip, first-fit ICB chunk reuse with an 800 MiB cache
+  budget, immediate idle-chunk release, completion-path residency reaping, proactive budget trimming and one
+  bounded prior-frame drain per frame when crossing budget, a dynamic MetalFX scaler, bounded AS recycle caches
+  (96 MiB / 64 entries) and TLAS aux ring 8. On the accepted P18u configuration matched runs peaked at
+  7,766-7,779 MB, transition reloads at 7,736 MB and a 30-minute soak at 7,853 MB with zero faults/timeouts/
+  errors/watchdogs.
+- **Steam UserStats vtable fix:** the win64 Steam shim now maps `SteamUser023`, `SteamFriends018`, `SteamUtils010`
+  and `SteamUserStats013` to version-specific slot tables. Previously the v011 slot indices were used for
+  `STEAMUSERSTATS_INTERFACE_VERSION013`, so `StoreStats()` slot 9 invoked `us_GetAchTime()` and corrupted the
+  achievements-provider vtable, crashing shrine weapon upgrades. The diagnostic armory-state wrapper was removed.
+- **Residency hardening:** heap-backed images are now marked resident through their owning `MTLHeap` in
+  descriptor updates, image copies/blits and MetalFX scaling, and replaced FFX scaler outputs are retired. This
+  addresses a residency-set leak that could overflow after long manual sessions (known trigger: Cmd+Shift+5 screen
+  capture UI); the candidate fix was not re-validated end-to-end before release because the local game install was
+  removed.
+
 ## Runtime selection and rollback
 
 Native Metal 4 is the default in this Mac Tech 8 version, not an optional mode:
@@ -284,7 +322,7 @@ from the user's own game copy:
 
 1. Verify Xcode, macOS SDK, Metal compiler, Python `capstone`/`lief` and the two supported game files by SHA-256.
 2. Translate `DOOMTheDarkAges.exe` (218,597 functions) and `bink2w64.dll` (670 functions, rebased to 0x162000000)
-   with the preserved MT8 translator; prepare the nine engine override targets.
+   with the preserved MT8 translator; prepare the 17 engine override targets.
 3. Build a bootstrap ARM64 executable, run it once locally to dump the Steam DRM payload image through
    `MT8_DUMP_PROTECT_REGION`, unrelocate it into `build/payload_pe.dll`, translate it as module `steamdrmp` at
    0x170000000, generate `PayloadAdopt.c`/`payload.mk`, and relink the final executable.

@@ -1,11 +1,13 @@
-Mac Tech 8 Converter 1.0.2 (Hotfix)
-===================================
+Mac Tech 8 Converter 1.4
+=======================
 
 Mac Tech 8 Converter turns your legitimately owned DOOM: The Dark Ages installation (Steam build 27066359)
 into a native Apple Silicon (arm64) macOS application. It embeds the Recomp-Framework runtime, the preserved
 native Metal 4 guest renderer, the AVX/EVEX static recompiler, the guest shader converter and the Bink video
 translation rules. Nothing from the game is uploaded or included in this package: translation happens locally
-from your installation.
+from your installation. Version 1.4 adds native HDR/EDR presentation, native MetalFX frame
+interpolation, optional low-latency scheduling, expanded Sony/trackpad haptics, the P18
+streaming/memory optimizations and the Steam UserStats/armory fix.
 
 Quick start
 -----------

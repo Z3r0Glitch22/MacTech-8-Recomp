@@ -2901,3 +2901,13 @@ __attribute__((constructor)) static void input_script_start(void) {
     pthread_create(&thread, NULL, input_script, (void *)script);
     pthread_detach(thread);
 }
+
+/* P4: used by the independent present-stall watchdog. Returns true only when the swapchain
+ * window exists, is shown, is not minimized, and AppKit reports it visible. */
+int rt_window_visible_active(uint64_t hwnd) {
+    Win *win = win_get(hwnd);
+    if (!win || !(win->style & WS_VISIBLE)) return 0;
+    int minimized = 0, zoomed = 0, visible = 1;
+    if (win->ns) cocoa_window_state(win->ns, &minimized, &zoomed, &visible);
+    return (!minimized && visible) ? 1 : 0;
+}

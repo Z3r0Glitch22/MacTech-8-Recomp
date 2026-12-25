@@ -7,6 +7,15 @@
 #include <string.h>
 #include "game.h"
 
+/* P18: cap the engine's sampled-image streaming pool at 2048 MiB (4 x 512 MiB placement
+ * pools). A 1536 MiB experiment lowered peak memory to ~7.3 GB but caused 800k image binds /
+ * 768k destroys in a 16-minute soak and a guest abort, so 4 pools are required for streaming
+ * stability and visual parity. The explicit 1024 MiB minimum preserves the tested behaviour;
+ * user +is_poolSize / +is_poolSizeMin arguments take precedence in boot.c. */
+static const char *const mt8_extra_args[] = {
+    "+is_poolSizeMin", "1024", "+is_poolSize", "2048", NULL
+};
+
 const RtGame rt_game = {
     .name = "DOOM: The Dark Ages",
     .exe = "DOOMTheDarkAges.exe",
@@ -19,6 +28,7 @@ const RtGame rt_game = {
     .computer_name = "MacTech8",
     .pick_folder_msg = "Select your owned DOOM: The Dark Ages installation (the folder containing DOOMTheDarkAges.exe).",
     .exe_sha256 = "80ae52b96b0060122a8b4ea402490b838e5b791c5d5d2f161d970556e3d86d6f",
+    .extra_args = mt8_extra_args,
     .check_game_files = 1,
     .steam_require_ownership = 1,
     .windows_env = 1,

@@ -35,11 +35,17 @@ enum {
     IF_CLIENT,
     IF_REMOTESTORAGE,
     IF_GENERIC,
+    // Version-specific layouts (the game requests these exact interface versions; their vtable slots shifted).
+    IF_USER023,
+    IF_FRIENDS018,
+    IF_UTILS010,
+    IF_USERSTATS013,
     NIF
 };
 static const char *if_names[NIF] = { "ISteamUser",      "ISteamFriends",       "ISteamUtils",      "ISteamApps",
                                      "ISteamUserStats", "ISteamMatchmaking",   "ISteamNetworking", "ISteamController",
-                                     "ISteamClient",    "ISteamRemoteStorage", "ISteamGeneric" };
+                                     "ISteamClient",    "ISteamRemoteStorage", "ISteamGeneric",    "ISteamUser023",
+                                     "ISteamFriends018", "ISteamUtils010",     "ISteamUserStats013" };
 static uint64_t interface_objects[NIF];
 #include "game.h"
 #define app_id (rt_game.steam_app_id)
@@ -1272,6 +1278,56 @@ __attribute__((constructor)) static void steam_slots(void) {
     slot_handlers[IF_USERSTATS][13] = us_Progress;
     slot_handlers[IF_USERSTATS][14] = us_NumAch;
     slot_handlers[IF_USERSTATS][15] = us_AchName;
+    // SteamUser023: CancelAuthTicket=17, RequestEncryptedAppTicket=21, GetEncryptedAppTicket=22,
+    // GetPlayerSteamLevel=24 (the slots above are the older layout).
+    slot_handlers[IF_USER023][1] = u_BLoggedOn;
+    slot_handlers[IF_USER023][2] = u_GetSteamID;
+    slot_handlers[IF_USER023][13] = u_GetAuthSessionTicket;
+    slot_handlers[IF_USER023][17] = u_CancelAuthTicket;
+    slot_handlers[IF_USER023][21] = u_RequestEncryptedAppTicket;
+    slot_handlers[IF_USER023][22] = u_GetEncryptedAppTicket;
+    slot_handlers[IF_USER023][24] = u_GetPlayerSteamLevel;
+    // SteamFriends018: GetFriendCount=2, GetFriendByIndex=3, Relationship=4, PersonaState=5,
+    // PersonaName=6, InviteDialog=32, avatars=33/34/35, RichPresence=41/42/43.
+    slot_handlers[IF_FRIENDS018][0] = f_GetPersonaName;
+    slot_handlers[IF_FRIENDS018][2] = f_FriendCount;
+    slot_handlers[IF_FRIENDS018][3] = f_FriendByIndex;
+    slot_handlers[IF_FRIENDS018][4] = f_FriendRel;
+    slot_handlers[IF_FRIENDS018][5] = f_FriendState;
+    slot_handlers[IF_FRIENDS018][6] = f_FriendName;
+    slot_handlers[IF_FRIENDS018][32] = f_InviteDialog;
+    slot_handlers[IF_FRIENDS018][33] = f_SmallAvatar;
+    slot_handlers[IF_FRIENDS018][34] = f_MediumAvatar;
+    slot_handlers[IF_FRIENDS018][35] = f_LargeAvatar;
+    slot_handlers[IF_FRIENDS018][41] = f_SetRP;
+    slot_handlers[IF_FRIENDS018][42] = f_ClearRP;
+    slot_handlers[IF_FRIENDS018][43] = f_GetRP;
+    // SteamUtils010: GetAppID=8, IsAPICallCompleted=10, FailureReason=11, CallResult=12,
+    // IsOverlayEnabled=15, IsSteamRunningOnSteamDeck=32 (older layout had these at 9/11/12/13/17/34).
+    slot_handlers[IF_UTILS010][2] = ut_GetConnectedUniverse;
+    slot_handlers[IF_UTILS010][4] = ut_GetIPCountry;
+    slot_handlers[IF_UTILS010][5] = ut_ImageSize;
+    slot_handlers[IF_UTILS010][6] = ut_ImageRGBA;
+    slot_handlers[IF_UTILS010][8] = ut_GetAppID;
+    slot_handlers[IF_UTILS010][10] = ut_IsAPICallCompleted;
+    slot_handlers[IF_UTILS010][11] = ut_GetAPICallFailureReason;
+    slot_handlers[IF_UTILS010][12] = ut_GetAPICallResult;
+    slot_handlers[IF_UTILS010][15] = ut_IsOverlayEnabled;
+    slot_handlers[IF_UTILS010][32] = ut_IsSteamRunningOnSteamDeck;
+    // SteamUserStats013 removed RequestCurrentStats at slot 0; everything through GetAchievementName shifts by -1.
+    slot_handlers[IF_USERSTATS013][0] = us_GetStat;
+    slot_handlers[IF_USERSTATS013][1] = us_GetStat;
+    slot_handlers[IF_USERSTATS013][2] = us_SetStat;
+    slot_handlers[IF_USERSTATS013][3] = us_SetStat;
+    slot_handlers[IF_USERSTATS013][5] = us_GetAch;
+    slot_handlers[IF_USERSTATS013][6] = us_SetAch;
+    slot_handlers[IF_USERSTATS013][7] = us_ClearAch;
+    slot_handlers[IF_USERSTATS013][8] = us_GetAchTime;
+    slot_handlers[IF_USERSTATS013][9] = us_Store;
+    slot_handlers[IF_USERSTATS013][11] = us_DispAttr;
+    slot_handlers[IF_USERSTATS013][12] = us_Progress;
+    slot_handlers[IF_USERSTATS013][13] = us_NumAch;
+    slot_handlers[IF_USERSTATS013][14] = us_AchName;
 }
 
 // ---------------- Steam Cloud for the Mac port ----------------
@@ -2019,6 +2075,15 @@ void I_steam_api64_dll_SteamRemoteStorage(CPU *c) {
 // Interfaces modelled here get their usual object; any other (HTTP, UGC, screenshots...) a generic one whose
 // slots all answer 0.
 static int iface_for_version(const char *version) {
+    // Layouts that changed in newer SDK interface versions. Keep the old map below for older versions.
+    if (!strcmp(version, "SteamUser023"))
+        return IF_USER023;
+    if (!strcmp(version, "SteamFriends018"))
+        return IF_FRIENDS018;
+    if (!strcmp(version, "SteamUtils010"))
+        return IF_UTILS010;
+    if (!strcmp(version, "STEAMUSERSTATS_INTERFACE_VERSION013"))
+        return IF_USERSTATS013;
     static const struct {
         const char *prefix;
         int iface;

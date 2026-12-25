@@ -21,7 +21,7 @@ typedef struct {
     const char *steam_folder;   // the game's folder in steamapps/common, for finding it
     uint32_t steam_app_id;   // Steam app ID (0: no Steam)
     const char *relaunch_prefix;   // CreateProcess/ShellExecute of an exe whose name starts with this relaunches us
-    const char *const *extra_args;   // arguments always appended to the game's command line (NULL-terminated, or NULL)
+    const char *const *extra_args;   // default arguments appended after the user's; a +option the user set is not overridden (NULL-terminated, or NULL)
     // save folder synced to Steam Cloud, under the data folder; "%llu" = Steam ID (or NULL)
     const char *cloud_save_dir;
     const char *cloud_prefix;   // name prefix of the synced files in the game's cloud space, e.g. "mygame-recomp/"

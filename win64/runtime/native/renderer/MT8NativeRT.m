@@ -341,6 +341,13 @@ static void rt_residency_remove(MT8RTContextObj *ctx, id<MTLAllocation> a) {
     if (ctx.deferResidency) { @synchronized (ctx) { ctx.residencyDirty = YES; } }
     else [ctx.residency commit];
 }
+static uint64_t *rt_retired_field(MT8RTStats *st, MT8RTAccelObj *a) {
+    if (!st || !a) return NULL;
+    if (a.raw) return (a.accelKind == MT8_RT_ACCEL_KIND_BLAS) ? &st->retired_raw_blas_bytes
+                                                              : (a.accelKind == MT8_RT_ACCEL_KIND_TLAS ? &st->retired_raw_tlas_bytes : NULL);
+    return (a.accelKind == MT8_RT_ACCEL_KIND_BLAS) ? &st->retired_reg_blas_bytes
+                                                    : (a.accelKind == MT8_RT_ACCEL_KIND_TLAS ? &st->retired_reg_tlas_bytes : NULL);
+}
 static void rt_unregister(MT8RTObject *obj, BOOL removeResidency, BOOL deferredAccel) {
     if (!obj) return;
     MT8RTContextObj *ctx = obj.ctx;
@@ -376,6 +383,7 @@ static void rt_unregister(MT8RTObject *obj, BOOL removeResidency, BOOL deferredA
                     if (st->live_accels) st->live_accels--;
                     if (a.accelKind == MT8_RT_ACCEL_KIND_BLAS) { if (st->live_blas) st->live_blas--; }
                     else if (a.accelKind == MT8_RT_ACCEL_KIND_TLAS) { if (st->live_tlas) st->live_tlas--; }
+                    if (deferredAccel) { uint64_t *rf = rt_retired_field(st, a); if (rf) *rf += a.allocatedSize; }
                     break;
                 }
                 case MT8RT_KIND_PIPELINE: if (st->live_pipelines) st->live_pipelines--; break;
@@ -428,6 +436,8 @@ static uint64_t rt_reap(MT8RTContextObj *ctx) {
         @synchronized (gRTLock) {
             if (ctx->_stats.live_accel_bytes >= rec.obj.allocatedSize) ctx->_stats.live_accel_bytes -= rec.obj.allocatedSize;
             else ctx->_stats.live_accel_bytes = 0;
+            uint64_t *rf = rt_retired_field(&ctx->_stats, rec.obj);
+            if (rf) { if (*rf >= rec.obj.allocatedSize) *rf -= rec.obj.allocatedSize; else *rf = 0; }
             if (ctx->_stats.retired_pending) ctx->_stats.retired_pending--;
             ctx->_stats.retired_finalized++;
         }
@@ -1281,10 +1291,14 @@ static id<MTLAccelerationStructure> rt_recycle_take(MT8RTContextObj *ctx, uint64
     @synchronized (ctx) {
         NSUInteger best = NSNotFound; uint64_t bestSz = 0;
         NSUInteger rn = ctx.accelRecycle.count;
+        /* P1a: do not hand a massively oversized recycled AS to a small request. Reusing a
+         * 100 KiB object for a 1.5 KiB compact destination permanently pins the larger
+         * allocation in a live token. Allow only small rounding slack. */
+        uint64_t slack = 4096ull + (minSize >> 5);
         for (NSUInteger i = 0; i < rn; i++) {
             id<MTLAccelerationStructure> cand = ctx.accelRecycle[i];
             uint64_t csz = (uint64_t)cand.size;
-            if (csz >= minSize && (best == NSNotFound || csz < bestSz)) { best = i; bestSz = csz; }
+            if (csz >= minSize && csz <= minSize + slack && (best == NSNotFound || csz < bestSz)) { best = i; bestSz = csz; }
         }
         if (best != NSNotFound) {
             as = ctx.accelRecycle[best];
@@ -1502,6 +1516,8 @@ int mt8_rt_accel_retire_raw(MT8RTAccel accel_handle) {
         if (a.accelKind == MT8_RT_ACCEL_KIND_BLAS) { if (st->live_blas) st->live_blas--; }
         else if (a.accelKind == MT8_RT_ACCEL_KIND_TLAS) { if (st->live_tlas) st->live_tlas--; }
         st->retired_pending++;
+        uint64_t *rf = rt_retired_field(st, a);
+        if (rf) *rf += a.allocatedSize;
     }
     MT8RTAccelRetireRecord *rec = [MT8RTAccelRetireRecord new];
     rec.obj = (__bridge_transfer MT8RTAccelObj *)accel_handle;

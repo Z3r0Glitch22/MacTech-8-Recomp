@@ -614,6 +614,12 @@ typedef struct MT8RTStats {
     uint64_t commits;
     uint64_t rejected_invalid_handles;
     uint64_t next_generation;
+    /* P0 ASLEDGER: bytes of retired acceleration structures waiting for completion,
+     * split by true acceleration kind and raw-vs-registered lifetime representation. */
+    uint64_t retired_raw_blas_bytes;
+    uint64_t retired_raw_tlas_bytes;
+    uint64_t retired_reg_blas_bytes;
+    uint64_t retired_reg_tlas_bytes;
 } MT8RTStats;
 
 /* ------------------------------------------------------------------------- */
