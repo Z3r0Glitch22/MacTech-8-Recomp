@@ -130,8 +130,34 @@ work, the version-aware Steam shim fix and the heap-aware residency fix.
 - **Residency hardening:** heap-backed images are now marked resident through their owning `MTLHeap` in
   descriptor updates, image copies/blits and MetalFX scaling, and replaced FFX scaler outputs are retired. This
   addresses a residency-set leak that could overflow after long manual sessions (known trigger: Cmd+Shift+5 screen
-  capture UI); the candidate fix was not re-validated end-to-end before release because the local game install was
-  removed.
+  capture UI); at 1.4 release time the candidate fix had not been re-validated end-to-end because the local game
+  install was removed. The 1.4.1 hotfix later re-qualified this path on the restored install (see below).
+
+## 1.4.1 hotfix: converter and capture reliability (renderer unchanged)
+
+Mac Tech 8 Converter 1.4.1 (build 6) is a maintenance hotfix on top of 1.4. It changes only converter, capture,
+tests and documentation files; all Native Metal 4 renderer sources remain byte-identical to the 1.4 baseline.
+
+- `capture_shaders.py` performs preflight validation (boot executable/architecture/dylibs/signature, bundled
+  MoltenVK, game file hashes, writable directories, disk space, Steam process/ownership mode, historical
+  environment consistency), records per-attempt return codes/signals/errno/timing/runtime-initialization status,
+  preserves per-attempt logs/statuses and archives prior capture diagnostics, and applies classified retries only
+  to transient failure categories.
+- `build_converter.sh` embeds `framework-manifest.json` (converter version/build, git revision/describe/dirty,
+  build identifier, per-resource SHA-256/size/symlink manifest). The Swift converter validates the installed
+  framework, atomically refreshes stale frameworks with rollback/recovery, archives legacy workspace logs,
+  invalidates incompatible generated artifacts and caches while reusing valid ones, and preserves user data.
+- **Export Diagnostics…** / `--export-diagnostics` writes a sanitized archive with system/framework identity,
+  dependency validation, capture logs/statuses/counts, filtered crash reports and an allowlisted/redacted
+  environment; local paths, Steam account identifiers/personas and token-like values are redacted, and game
+  binaries/shaders are excluded.
+- Validation on macOS 27.3.1 / Apple M4 Pro / 24 GB: exact public v1.4 DMG baseline (its archived capture log shows
+  a silent capture-process SIGSEGV at ~29.85 s); real upgrade of that populated workspace; 1,119.48 s controlled
+  native gameplay with two checkpoint reloads and verified save reload (wall median 20.95 ms / P99 31.52 ms, GPU
+  median 22.4 ms / P99 35.25 ms, Metal high-water 7,560 MB, zero runtime errors); separate Cmd+Shift+5 exercise
+  (macOS `screencaptureui` opened; game survived 10 s and the full 75 s post-trigger window with no IOGPU
+  residency overflow/SIGABRT/errors; Metal high-water 7,183 MB); and privacy scans across five diagnostics
+  archives. The original public-user macOS 27.3 failure remains pending affected-user confirmation or diagnostics.
 
 ## Runtime selection and rollback
 
@@ -327,8 +353,18 @@ from the user's own game copy:
    `MT8_DUMP_PROTECT_REGION`, unrelocate it into `build/payload_pe.dll`, translate it as module `steamdrmp` at
    0x170000000, generate `PayloadAdopt.c`/`payload.mk`, and relink the final executable.
 4. Run the local Vulkan capture pass with the bundled `vendor/libMoltenVK.1.4.3.dylib` (strict Metal 4 capture
-   library) and `MT8_SHADER_DUMP_DIR`. The scripted input advances the intro, warning, title and menu screens; a
-   transient capture crash is retried once; capture ends after gameplay or when the shader set stabilizes.
+   library) and `MT8_SHADER_DUMP_DIR`. Before launching, `capture_shaders.py` validates `build/boot` (existence,
+   arm64 architecture, dynamic libraries, signature), the bundled MoltenVK (architecture, dependencies, signature),
+   the supported game image hashes, writable output/run/runtime-log directories, free space, Steam process/API
+   libraries/ownership mode, and historical capture environment consistency. Capture retries are classified:
+   deterministic preflight/dependency/exit-before-runtime failures are not relaunched; signal terminations and
+   runtime-starting early exits may retry. Every attempt writes separate `capture-attempt-NN-console.log`,
+   `capture-attempt-NN-runtime.log` and `capture-attempt-NN-status.json` files (return code/signal, launch errno,
+   elapsed time, time to first shader, converter-vs-natural termination, runtime-initialization status), summarized in
+   `capture-summary.json`; compatibility names `capture.log`, `capture-console.log` and `capture-runtime.log` remain.
+   Pre-existing runtime logs are preserved separately and stale runtime output is never copied as a fresh attempt.
+   The scripted input advances the intro, warning, title and menu screens; capture ends after gameplay or when the
+   shader set stabilizes.
 5. Convert captured SPIR-V with `tools/mt8_guest_shaders.py` + `tools/mt8_guest_rt_shaders.py`
    (`tools/spirv_cross_metal4rt`, Apple `metal`/`metallib`), run offline SPIR-V write analysis for
    `ssbo_writes.txt`, write conservative `ssbo.txt`, and validate all required AOT outputs.
@@ -336,7 +372,14 @@ from the user's own game copy:
    `DOOM The Dark Ages.app` with `tools/make_app.py`, set `LSSupportsGameMode=false`, ad-hoc sign and verify.
 
 The converter GUI provides Steam auto-detection, folder picker, validation status, a single Convert button, Clean
-Rebuild, progress/log panel, Launch Game and Reveal App. The converted app defaults to Native Metal 4; the
+Rebuild, progress/log panel, Launch Game, Reveal App and Export Diagnostics. `converter/build_converter.sh` generates
+`framework-manifest.json` inside the embedded framework (converter version/build, source revision/describe, SHA-256
+resource manifest and build identifier); the Swift runner validates the installed framework, refreshes changed or
+incomplete frameworks through a staged atomic replacement, and invalidates incompatible generated artifacts/shader
+caches while preserving logs and user data. Export Diagnostics writes a sanitized `.zip` with system/chip/memory
+info, converter/framework versions, dependency validation, capture attempt logs/statuses and counts, relevant crash
+reports, and an allowlisted/redacted environment; game binaries, shaders, credentials and unrelated personal data are
+excluded. The converted app defaults to Native Metal 4; the
 converter's Launch Game renderer choice can test the explicit Vulkan/KosmicKrisp fallback. Workspace, framework,
 Python/translator, compiler-include and packaging paths are quoted throughout the profile makefiles and scripts,
 so the default `~/Library/Application Support/MacTech8/Converter` workspace, custom `--work` directories and game

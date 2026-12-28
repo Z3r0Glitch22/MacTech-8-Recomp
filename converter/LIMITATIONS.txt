@@ -1,23 +1,25 @@
-Known limitations (1.4)
-=======================
+Known limitations (1.4.1)
+=========================
 - This is a prerelease for the experimental beta, not a stable release.
 - Signing: the converter app and the app it produces are ad-hoc signed only. No Apple Developer ID signing or
   notarization is configured; Gatekeeper may require right-click > Open or Open Anyway on first launch.
-- Known crash (Cmd+Shift+5): during long manual sessions, invoking the macOS screen-capture shortcut
-  Cmd+Shift+5 (screencaptureui) triggered a Metal residency-set overflow and abort in an earlier build
-  (IOGPU "Unable to add allocation to set", then SIGABRT in the acceleration-structure copy path). The leak was
-  tracked to heap-backed image textures being added individually to the shared MTLResidencySet and never removed;
-  1.4 switches descriptor/copy/MetalFX residency marking to the owning MTLHeap and retires replaced scaler
-  outputs, and adds a `res_set` count to DIAGMEM. The screen-capture trigger path has not yet been re-validated
-  end-to-end (the local game install was removed before re-testing); avoid Cmd+Shift+5 during long sessions
-  until this is re-checked.
-- Memory/streaming validation: the P18 configured build measured 7,766-7,779 MB Metal high-water across matched
-  full-route runs, 7,736 MB across three checkpoint reloads, and 7,853 MB over a 30-minute soak (wall median
-  43.5 ms; zero faults/timeouts/queue errors/watchdogs). A separate manual session on the pre-release candidate
-  reached 9,963 MB high-water in the heavier hub/shrine save and triggered the residency issue above. The 1.4
-  release build combines the P18 streaming/memory work with the final Steam shim and residency changes but could
-  not be re-soaked after the game installation was removed; treat memory behaviour in heavier content as bounded
-  samples rather than exhaustive full-game coverage.
+- Cmd+Shift+5 screen-capture shortcut (P18 residency path): an earlier build hit a Metal residency-set overflow
+  (IOGPU "Unable to add allocation to set", 929,390 entries) and aborted when the macOS screen-capture UI was
+  invoked during a long session; 1.4 changed heap-backed image residency marking to the owning MTLHeap and
+  retired replaced MetalFX scaler outputs. The 1.4.1 hardened-converter build was exercised separately for this
+  path on macOS 27.3.1 (Apple M4 Pro, 24 GB): after about 90 s in-game the shortcut opened `screencaptureui`, and
+  the game stayed alive through the 10 s and full 75 s post-trigger windows with zero runtime/monitor errors, no
+  IOGPU residency overflow/SIGABRT and no new crash reports (Metal high-water 7,183 MB, footprint high-water
+  13,207 MB). This is a single bounded session, not a long-session stress test; the renderer source is unchanged
+  from 1.4.
+- Memory/streaming validation: the 1.4.1 hardened-converter/upgraded build was exercised in a controlled native
+  run of 1,119.48 s (18.7 min) in-game with the initial load, two checkpoint reloads (1.6 s and 1.7 s), save and
+  reload verification, and clean menu exit: 27,157 in-game frame samples, wall median 20.95 ms / P99 31.52 ms,
+  GPU median 22.4 ms / P99 35.25 ms, Metal high-water 7,560 MB, process footprint high-water 13,500 MB, wired max
+  10,989.92 MB, zero runtime error or signal markers. This is a bounded sample, not exhaustive full-game
+  coverage; heavier hub/shrine content and multi-hour soak testing remain outside this qualification. (The 1.4
+  P18u baseline reported 7,766-7,779 MB on matched routes, 7,736 MB across checkpoint reloads and 7,853 MB over a
+  30-minute soak; a manual pre-release session on heavier content reached 9,963 MB before the residency fix.)
 - Default streaming pool: capped at 2048 MiB (`+is_poolSizeMin 1024 +is_poolSize 2048`); the 1536 MiB experiment
   was rejected after a guest abort under sustained churn. User-supplied `+is_poolSize` options are honoured.
 - Native HDR/EDR: implemented for EDR-capable displays (HDR10 ST2084/HLG swapchain formats plus CAEDRMetadata;
@@ -47,12 +49,18 @@ Known limitations (1.4)
   ssbo_writes.txt when available.
 - Shader generation: conversion runs a local Vulkan capture pass with the bundled MoltenVK strict Metal 4 capture
   library and Xcode's Metal Toolchain (Xcode 26+ may need the MetalToolchain component). The historical capture
-  library is a preserved development library and can occasionally crash during startup; the converter retries
-  once automatically. Captured shaders, the extracted Steam DRM payload dump, translated payload C and AOT
-  libraries stay local to the build workspace and are not distributed.
+  library can occasionally terminate during startup; 1.4.1 validates dependencies/signatures/architectures/Steam
+  state before launch, records per-attempt return codes/signals and first-shader timing, and retries only
+  classified transient failures (deterministic preflight/dependency exits are not retried). Captured shaders, the
+  extracted Steam DRM payload dump, translated payload C and AOT libraries stay local to the build workspace and
+  are not distributed.
 - Steam: the Steam client must be running and signed in to the account that owns DOOM: The Dark Ages for both
   conversion (payload extraction/ownership check) and gameplay. Online sign-in services are required by the game.
 - Input/controller, every level/transition, manual save-slot management, visual parity across all displays and
   exhaustive long soak testing have not been exhaustively exercised.
-- Tested on macOS 27.2 / Xcode 27.2 / Apple M4 Pro (24 GB). macOS 26+ and an Apple Silicon GPU with hardware ray
-  tracing (M3/M4 family or newer) are required for Native Metal 4.
+- Original public-user failure: the specific macOS 27.3 failure reported by an earlier public user was not
+  reproduced on the maintainer host and is not conclusively resolved by local qualification; 1.4.1 was validated
+  on macOS 27.3.1, including the exact public v1.4 DMG baseline and a real upgrade from a populated v1.4
+  workspace. If conversion fails, use Export Diagnostics... and attach the sanitized archive.
+- Tested on macOS 27.3.1 (build 26C91) / Xcode 27.3 / Apple M4 Pro (24 GB). macOS 26+ and an Apple Silicon GPU
+  with hardware ray tracing (M3/M4 family or newer) are required for Native Metal 4.

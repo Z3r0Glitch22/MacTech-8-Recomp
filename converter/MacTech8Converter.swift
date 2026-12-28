@@ -1,5 +1,6 @@
 import AppKit
 import CryptoKit
+import UniformTypeIdentifiers
 import Foundation
 import SwiftUI
 
@@ -85,21 +86,294 @@ func detectGameDirectory() -> URL? {
     return nil
 }
 
+
+let requiredFrameworkResourcePaths: [String] = [
+    "win64/win64.mk",
+    "win64/runtime/native/renderer/MT8NativeGuest.m",
+    "profiles/doom-the-dark-ages/scripts/build.sh",
+    "profiles/doom-the-dark-ages/scripts/capture_shaders.py",
+    "profiles/doom-the-dark-ages/scripts/build_shaders.py",
+    "profiles/doom-the-dark-ages/scripts/prepare_generated.py",
+    "profiles/doom-the-dark-ages/src/game.c",
+    "profiles/doom-the-dark-ages/vendor/libMoltenVK.1.4.3.dylib",
+    "tools/mt8_guest_shaders.py",
+    "tools/mt8_guest_rt_shaders.py",
+    "tools/spirv_cross_metal4rt",
+]
+let frameworkManifestFilename = "framework-manifest.json"
+let frameworkStateFilename = ".converter-workspace-state.json"
+
+func sha256Data(_ data: Data) -> String {
+    SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+}
+
+struct FrameworkResource: Codable {
+    let path: String
+    let type: String
+    let size: Int?
+    let sha256: String?
+    let target: String?
+}
+
+struct FrameworkManifest: Codable {
+    let schema_version: Int
+    let converter_version: String
+    let converter_build: String
+    let framework_source_revision: String
+    let framework_source_describe: String
+    let framework_source_dirty: Bool
+    let framework_build_identifier: String
+    let resource_tree_sha256: String
+    let required_resources: [String]
+    let resource_count: Int
+    let resources: [FrameworkResource]
+}
+
+struct WorkspaceState: Codable {
+    let schema_version: Int
+    let framework_build_identifier: String
+    let framework_manifest_sha256: String
+    let framework_source_revision: String
+    let updated_at: String
+    let generated_artifacts_invalidated: Bool
+}
+
+enum ConverterError: LocalizedError {
+    case framework(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .framework(let message): return message
+        }
+    }
+}
+
+func entryExists(_ url: URL) -> Bool {
+    let fm = FileManager.default
+    if fm.fileExists(atPath: url.path) { return true }
+    return (try? fm.destinationOfSymbolicLink(atPath: url.path)) != nil
+}
+
+func readFrameworkManifest(from directory: URL) throws -> (FrameworkManifest, Data, String) {
+    let manifestURL = directory.appendingPathComponent(frameworkManifestFilename)
+    guard let data = try? Data(contentsOf: manifestURL) else {
+        throw ConverterError.framework("Framework manifest is missing at \(manifestURL.path). Rebuild or re-download the converter app.")
+    }
+    let manifest: FrameworkManifest
+    do {
+        manifest = try JSONDecoder().decode(FrameworkManifest.self, from: data)
+    } catch {
+        throw ConverterError.framework("Framework manifest at \(manifestURL.path) is malformed: \(error.localizedDescription)")
+    }
+    guard manifest.schema_version == 1 else {
+        throw ConverterError.framework("Unsupported framework manifest schema \(manifest.schema_version) at \(manifestURL.path).")
+    }
+    guard !manifest.framework_build_identifier.isEmpty, !manifest.resources.isEmpty else {
+        throw ConverterError.framework("Framework manifest at \(manifestURL.path) has no build identifier or resources.")
+    }
+    let declared = Set(manifest.resources.map { $0.path })
+    let required = Set(requiredFrameworkResourcePaths).union(manifest.required_resources)
+    let missing = required.subtracting(declared).sorted()
+    if !missing.isEmpty {
+        throw ConverterError.framework("Framework manifest is missing required resource declarations: \(missing.joined(separator: ", ")).")
+    }
+    return (manifest, data, sha256Data(data))
+}
+
+func validateFrameworkDirectory(_ directory: URL, expectedManifestData: Data? = nil,
+                                expectedManifest: FrameworkManifest? = nil,
+                                verifyHashes: Bool = true) -> [String] {
+    if !entryExists(directory) { return ["framework directory is missing: \(directory.path)"] }
+    let manifest: FrameworkManifest
+    let data: Data
+    do {
+        (manifest, data, _) = try readFrameworkManifest(from: directory)
+    } catch {
+        return [error.localizedDescription]
+    }
+    var errors: [String] = []
+    if let expected = expectedManifestData, data != expected {
+        errors.append("installed framework manifest differs from the embedded framework manifest")
+    }
+    if let expected = expectedManifest {
+        if manifest.framework_build_identifier != expected.framework_build_identifier {
+            errors.append("installed framework build \(manifest.framework_build_identifier) does not match embedded build \(expected.framework_build_identifier)")
+        }
+        if manifest.resource_tree_sha256 != expected.resource_tree_sha256 {
+            errors.append("installed framework resource tree does not match the embedded resource tree")
+        }
+    }
+    let fm = FileManager.default
+    let declared = Set(manifest.resources.map { $0.path })
+    let required = Set(requiredFrameworkResourcePaths).union(manifest.required_resources)
+    for item in required.subtracting(declared).sorted() {
+        errors.append("required framework resource \(item) is not present in the manifest")
+    }
+    for resource in manifest.resources {
+        let parts = resource.path.split(separator: "/")
+        if resource.path.hasPrefix("/") || parts.contains("..") || parts.isEmpty {
+            errors.append("unsafe resource path in framework manifest: \(resource.path)")
+            continue
+        }
+        let full = directory.appendingPathComponent(resource.path)
+        let attrs = try? fm.attributesOfItem(atPath: full.path)
+        let fileType = attrs?[.type] as? FileAttributeType
+        switch resource.type {
+        case "file":
+            if fileType != .typeRegular {
+                errors.append("missing framework resource \(resource.path)")
+                continue
+            }
+            if let expectedSize = resource.size,
+               let actualSize = (attrs?[.size] as? NSNumber)?.intValue, actualSize != expectedSize {
+                errors.append("framework resource \(resource.path) size \(actualSize) does not match manifest size \(expectedSize)")
+                continue
+            }
+            if verifyHashes, let expectedHash = resource.sha256 {
+                if sha256File(full) != expectedHash {
+                    errors.append("framework resource \(resource.path) failed SHA-256 validation")
+                }
+            }
+        case "symlink":
+            if fileType != .typeSymbolicLink {
+                errors.append("framework symlink \(resource.path) is missing")
+            } else if let actualTarget = try? fm.destinationOfSymbolicLink(atPath: full.path),
+                      let expectedTarget = resource.target, actualTarget != expectedTarget {
+                errors.append("framework symlink \(resource.path) target differs from manifest")
+            }
+        default:
+            errors.append("unsupported framework resource type \(resource.type) for \(resource.path)")
+        }
+    }
+    return errors
+}
+
+func validateBundledFramework(_ bundled: URL) throws -> (FrameworkManifest, Data, String) {
+    guard entryExists(bundled) else {
+        throw ConverterError.framework("The converter's embedded framework resources are missing at \(bundled.path). Rebuild or re-download the converter app.")
+    }
+    let (manifest, data, sha) = try readFrameworkManifest(from: bundled)
+    let errors = validateFrameworkDirectory(bundled, verifyHashes: true)
+    if !errors.isEmpty {
+        let summary = errors.prefix(6).joined(separator: "; ")
+        throw ConverterError.framework("The converter's embedded framework failed validation: \(summary). Rebuild or re-download the converter app.")
+    }
+    return (manifest, data, sha)
+}
+
+func cleanupStaleFrameworkEntries(workRoot: URL) {
+    let fm = FileManager.default
+    guard let items = try? fm.contentsOfDirectory(at: workRoot, includingPropertiesForKeys: nil) else { return }
+    for item in items {
+        let name = item.lastPathComponent
+        if name.hasPrefix(".framework-staging-") || name.hasPrefix(".framework-backup-") {
+            try? fm.removeItem(at: item)
+        }
+    }
+}
+
+func installFrameworkAtomically(bundled: URL, frameworkDir: URL, workRoot: URL) throws -> FrameworkManifest {
+    let fm = FileManager.default
+    let (manifest, manifestData, _) = try validateBundledFramework(bundled)
+    try fm.createDirectory(at: workRoot, withIntermediateDirectories: true)
+    let token = UUID().uuidString
+    let staging = workRoot.appendingPathComponent(".framework-staging-\(token)")
+    let backup = workRoot.appendingPathComponent(".framework-backup-\(token)")
+    defer {
+        try? fm.removeItem(at: staging)
+        try? fm.removeItem(at: backup)
+    }
+    do {
+        try fm.copyItem(at: bundled, to: staging)
+    } catch {
+        throw ConverterError.framework("Could not stage embedded framework resources: \(error.localizedDescription)")
+    }
+    let stagingErrors = validateFrameworkDirectory(staging, expectedManifestData: manifestData, expectedManifest: manifest)
+    if !stagingErrors.isEmpty {
+        throw ConverterError.framework("Staged framework failed validation: \(stagingErrors.prefix(4).joined(separator: "; "))")
+    }
+    let hadOld = entryExists(frameworkDir)
+    do {
+        if hadOld { try fm.moveItem(at: frameworkDir, to: backup) }
+        try fm.moveItem(at: staging, to: frameworkDir)
+        let installedErrors = validateFrameworkDirectory(frameworkDir, expectedManifestData: manifestData, expectedManifest: manifest)
+        if !installedErrors.isEmpty {
+            throw ConverterError.framework("Installed framework failed validation: \(installedErrors.prefix(4).joined(separator: "; "))")
+        }
+        if hadOld { try? fm.removeItem(at: backup) }
+        return manifest
+    } catch {
+        try? fm.removeItem(at: frameworkDir)
+        if hadOld, entryExists(backup) { try? fm.moveItem(at: backup, to: frameworkDir) }
+        throw ConverterError.framework("Could not install embedded framework atomically: \(error.localizedDescription)")
+    }
+}
+
+func archiveProjectLogs(projectDir: URL, workRoot: URL, label: String) throws {
+    let fm = FileManager.default
+    let logs = projectDir.appendingPathComponent("build/logs")
+    guard entryExists(logs) else { return }
+    let archiveRoot = workRoot.appendingPathComponent("logs-archive", isDirectory: true)
+    try fm.createDirectory(at: archiveRoot, withIntermediateDirectories: true)
+    let safeLabel = label.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: " ", with: "_")
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.dateFormat = "yyyyMMdd-HHmmss"
+    var destination = archiveRoot.appendingPathComponent("\(safeLabel)-\(formatter.string(from: Date()))")
+    var suffix = 1
+    while entryExists(destination) {
+        destination = archiveRoot.appendingPathComponent("\(safeLabel)-\(formatter.string(from: Date()))-\(suffix)")
+        suffix += 1
+    }
+    try fm.copyItem(at: logs, to: destination)
+}
+
+func syncProfileDirectory(profileSource: URL, projectDir: URL) throws {
+    let fm = FileManager.default
+    let items = ["Makefile", "modules.mk", "recomp.json", "scripts", "src", "vendor"]
+    for item in items {
+        let source = profileSource.appendingPathComponent(item)
+        guard entryExists(source) else {
+            throw ConverterError.framework("The DOOM: The Dark Ages conversion profile item \(item) is missing from the converter resources.")
+        }
+        let destination = projectDir.appendingPathComponent(item)
+        let staged = projectDir.appendingPathComponent(".profile-staging-\(item)-\(UUID().uuidString)")
+        let backup = projectDir.appendingPathComponent(".profile-backup-\(item)-\(UUID().uuidString)")
+        try fm.copyItem(at: source, to: staged)
+        let hadOld = entryExists(destination)
+        do {
+            if hadOld { try fm.moveItem(at: destination, to: backup) }
+            try fm.moveItem(at: staged, to: destination)
+            if hadOld { try? fm.removeItem(at: backup) }
+        } catch {
+            try? fm.removeItem(at: staged)
+            if hadOld, entryExists(backup), !entryExists(destination) {
+                try? fm.moveItem(at: backup, to: destination)
+            }
+            throw ConverterError.framework("Could not update conversion profile item \(item): \(error.localizedDescription)")
+        }
+    }
+}
+
 // MARK: - Work directory and conversion runner
 
 final class ConversionRunner {
     let workRoot: URL
+    let bundledFrameworkOverride: URL?
+    private(set) var frameworkBuildIdentifier: String?
+    private(set) var lastWorkspaceInvalidated = false
     var frameworkDir: URL { workRoot.appendingPathComponent("framework") }
     var projectDir: URL { workRoot.appendingPathComponent("DoomTheDarkAges-Recomp") }
     var appURL: URL { projectDir.appendingPathComponent("build/\(appFileName)") }
 
-    init(workRoot: URL? = nil) {
+    init(workRoot: URL? = nil, bundledFramework: URL? = nil) {
         if let explicit = workRoot {
             self.workRoot = explicit
         } else {
             let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
             self.workRoot = base.appendingPathComponent("MacTech8/Converter")
         }
+        self.bundledFrameworkOverride = bundledFramework
     }
 
     static func bundleResource(_ name: String) -> URL {
@@ -112,47 +386,70 @@ final class ConversionRunner {
         return cwd.appendingPathComponent(name)
     }
 
+    func resolvedBundledFramework() -> URL {
+        bundledFrameworkOverride ?? ConversionRunner.bundleResource("framework")
+    }
+
     func prepareWorkDirectory(clean: Bool = false) throws {
         let fm = FileManager.default
         try fm.createDirectory(at: workRoot, withIntermediateDirectories: true)
-        if clean {
-            try? fm.removeItem(at: frameworkDir)
-            try? fm.removeItem(at: projectDir)
+        let bundledFramework = resolvedBundledFramework()
+        let (manifest, manifestData, manifestSHA) = try validateBundledFramework(bundledFramework)
+
+        cleanupStaleFrameworkEntries(workRoot: workRoot)
+        let installedErrors = validateFrameworkDirectory(frameworkDir, expectedManifestData: manifestData,
+                                                         expectedManifest: manifest)
+        var frameworkChanged = false
+        if !installedErrors.isEmpty {
+            _ = try installFrameworkAtomically(bundled: bundledFramework, frameworkDir: frameworkDir, workRoot: workRoot)
+            frameworkChanged = true
         }
-        let bundledFramework = ConversionRunner.bundleResource("framework")
-        guard fm.fileExists(atPath: bundledFramework.appendingPathComponent("win64/win64.mk").path) else {
-            throw NSError(domain: "MacTech8Converter", code: 2, userInfo: [NSLocalizedDescriptionKey:
-                "The converter's embedded framework resources are missing. Rebuild or re-download the converter app."])
+        frameworkBuildIdentifier = manifest.framework_build_identifier
+
+        let stateURL = workRoot.appendingPathComponent(frameworkStateFilename)
+        let previousState = (try? Data(contentsOf: stateURL)).flatMap {
+            try? JSONDecoder().decode(WorkspaceState.self, from: $0)
         }
-        let frameworkReady = fm.fileExists(atPath: frameworkDir.appendingPathComponent("win64/win64.mk").path)
-            && fm.fileExists(atPath: frameworkDir.appendingPathComponent("profiles/doom-the-dark-ages/scripts/build.sh").path)
-        if !frameworkReady {
-            if fm.fileExists(atPath: frameworkDir.path) { try fm.removeItem(at: frameworkDir) }
-            try fm.copyItem(at: bundledFramework, to: frameworkDir)
-        }
-        let profileSource = frameworkDir.appendingPathComponent("profiles/doom-the-dark-ages")
-        guard fm.fileExists(atPath: profileSource.path) else {
-            throw NSError(domain: "MacTech8Converter", code: 3, userInfo: [NSLocalizedDescriptionKey:
-                "The DOOM: The Dark Ages conversion profile is missing from the converter resources."])
+        let stateMatches = previousState?.schema_version == 1
+            && previousState?.framework_build_identifier == manifest.framework_build_identifier
+            && previousState?.framework_manifest_sha256 == manifestSHA
+        let needsInvalidation = clean || frameworkChanged || !stateMatches
+        lastWorkspaceInvalidated = needsInvalidation
+
+        if needsInvalidation, entryExists(projectDir) {
+            try archiveProjectLogs(projectDir: projectDir, workRoot: workRoot,
+                                   label: previousState?.framework_build_identifier ?? "legacy-workspace")
+            try fm.removeItem(at: projectDir)
         }
         try fm.createDirectory(at: projectDir, withIntermediateDirectories: true)
-        for item in ["Makefile", "modules.mk", "recomp.json", "scripts", "src", "vendor"] {
-            let src = profileSource.appendingPathComponent(item)
-            let dst = projectDir.appendingPathComponent(item)
-            if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
-            try fm.copyItem(at: src, to: dst)
+
+        let profileSource = frameworkDir.appendingPathComponent("profiles/doom-the-dark-ages")
+        guard fm.fileExists(atPath: profileSource.path) else {
+            throw ConverterError.framework("The DOOM: The Dark Ages conversion profile is missing from the converter resources.")
         }
+        try syncProfileDirectory(profileSource: profileSource, projectDir: projectDir)
+
         let frameworkLink = projectDir.appendingPathComponent("framework")
-        if fm.fileExists(atPath: frameworkLink.path) || (try? frameworkLink.checkResourceIsReachable()) == true {
-            try? fm.removeItem(at: frameworkLink)
-        }
+        if entryExists(frameworkLink) { try fm.removeItem(at: frameworkLink) }
         try fm.createSymbolicLink(atPath: frameworkLink.path, withDestinationPath: frameworkDir.path)
+
         // Keep scripts executable after copying.
         if let enumerator = fm.enumerator(at: projectDir.appendingPathComponent("scripts"), includingPropertiesForKeys: nil) {
             for case let url as URL in enumerator {
                 try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
             }
         }
+
+        let state = WorkspaceState(schema_version: 1,
+                                   framework_build_identifier: manifest.framework_build_identifier,
+                                   framework_manifest_sha256: manifestSHA,
+                                   framework_source_revision: manifest.framework_source_revision,
+                                   updated_at: ISO8601DateFormatter().string(from: Date()),
+                                   generated_artifacts_invalidated: needsInvalidation)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(state).write(to: stateURL, options: .atomic)
+        cleanupStaleFrameworkEntries(workRoot: workRoot)
     }
 
     func run(gameDirectory: URL, renderer: String, clean: Bool = false, onLine: @escaping (String) -> Void, completion: @escaping (Int32) -> Void) {
@@ -233,6 +530,289 @@ final class ConversionRunner {
     }
 }
 
+func collectValidationLines(gamePath: String) -> (lines: [String], ok: Bool) {
+    let fm = FileManager.default
+    var lines: [String] = []
+    var ok = true
+    let arm = ProcessInfo.processInfo.machineArchitecture == "arm64"
+    lines.append((arm ? "OK  " : "ERR ") + "Apple Silicon (arm64) Mac")
+    if !arm { ok = false }
+    let (metalStatus, _) = runTool("/usr/bin/xcrun", ["--sdk", "macosx", "metal", "--version"])
+    lines.append((metalStatus == 0 ? "OK  " : "ERR ") + "Xcode Metal compiler and macOS SDK")
+    if metalStatus != 0 { ok = false }
+    if let python = findPython() {
+        lines.append("OK  Python dependencies (capstone, lief) at \(python)")
+    } else {
+        lines.append("WARN Python dependencies missing; conversion will create .venv with pip (network needed)")
+    }
+    let gameURL = URL(fileURLWithPath: (gamePath as NSString).expandingTildeInPath)
+    let exe = gameURL.appendingPathComponent("DOOMTheDarkAges.exe")
+    let bink = gameURL.appendingPathComponent("bink2w64.dll")
+    if fm.fileExists(atPath: exe.path), sha256File(exe) == gameExeSHA,
+       fm.fileExists(atPath: bink.path), sha256File(bink) == binkSHA {
+        lines.append("OK  Supported DOOM: The Dark Ages image and bink2w64.dll verified")
+    } else {
+        lines.append("ERR Game folder must contain the supported DOOMTheDarkAges.exe and bink2w64.dll")
+        ok = false
+    }
+    let steamRunning = NSWorkspace.shared.runningApplications.contains { ($0.bundleIdentifier ?? "").lowercased().contains("steam") }
+    lines.append((steamRunning ? "OK  " : "WARN ") + "Steam client running (required for ownership and online sign-in at launch)")
+    do {
+        let runner = ConversionRunner()
+        let (manifest, _, _) = try validateBundledFramework(runner.resolvedBundledFramework())
+        lines.append("OK  Embedded framework \(manifest.framework_build_identifier) (converter \(manifest.converter_version) build \(manifest.converter_build))")
+    } catch {
+        lines.append("ERR Embedded framework validation failed: \(error.localizedDescription)")
+        ok = false
+    }
+    return (lines, ok)
+}
+
+// MARK: - Diagnostic export (sanitized; no game binaries, shaders or credentials)
+
+func sanitizeDiagnosticText(_ input: String) -> String {
+    var text = input
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    if !home.isEmpty { text = text.replacingOccurrences(of: home, with: "~") }
+    let patterns: [(String, String)] = [
+        ("/Users/[^/\\s:\"]+", "~"),
+        ("(?i)((?:token|password|passwd|secret|api[_-]?key|authorization|auth[_-]?ticket|session[_-]?(?:id|token)?|cookie)\\s*[=:]\\s*)([^\\s,;]+)", "$1<redacted>"),
+        ("(?i)(bearer\\s+)[A-Za-z0-9._~+/-]+=*", "$1<redacted>"),
+        ("(?i)(online as )\"[^\"]*\"", "$1\"<redacted>\""),
+        ("(?i)(Steam initialized for )[^\\r\\n]+", "$1<redacted>"),
+        ("(?i)(TriggerLocalUserSignInEvent - User ')[^']*(' (?:signed in|promoted) - )\\d+", "$1<redacted>$2<redacted>"),
+        ("(?i)(User ')[^']*(' (?:signed in|promoted|demoted) - )\\d+", "$1<redacted>$2<steamid>"),
+        ("(?i)(User ')[^']*(')", "$1<redacted>$2"),
+        ("(?i)((?:Steam ID|steamid|steam3(?:id)?|account(?:[ _-]?id)?)\\s*[:=#]?\\s*)\\d{5,20}", "$1<steamid>"),
+        ("(?i)((?:signed in|promoted|demoted)\\s*[-:=]\\s*)\\d{5,20}", "$1<steamid>"),
+        ("7656119\\d{10}", "<steamid>"),
+    ]
+    for (pattern, template) in patterns {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { continue }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: template)
+    }
+    return text
+}
+
+func sanitizedDiagnosticEnvironment() -> [String: String] {
+    let allowedExact: Set<String> = [
+        "LANG", "LC_ALL", "LC_CTYPE", "TERM", "SHELL", "TMPDIR", "SDKROOT", "DEVELOPER_DIR",
+        "MACOSX_DEPLOYMENT_TARGET", "ARCHS", "CONDA_DEFAULT_ENV",
+    ]
+    let allowedPrefixes = ["MT8_", "RT_", "MAGE_", "MVK_", "XCODE_", "DEVELOPER_"]
+    let sensitiveFragments = ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY", "APIKEY", "CREDENTIAL",
+                              "AUTHORIZATION", "AUTH_TICKET", "COOKIE", "SESSION", "PRIVATE_KEY", "ACCESS_KEY"]
+    var out: [String: String] = [:]
+    for (key, value) in ProcessInfo.processInfo.environment {
+        let upper = key.uppercased()
+        if sensitiveFragments.contains(where: { upper.contains($0) }) { continue }
+        if !(allowedExact.contains(key) || allowedPrefixes.contains(where: { key.hasPrefix($0) })) { continue }
+        if key.hasPrefix("MT8_STEAM_API") || key == "MT8_STEAM_OFFLINE" { continue }
+        out[key] = sanitizeDiagnosticText(value)
+    }
+    return out
+}
+
+func jsonText(_ object: Any) -> String {
+    guard JSONSerialization.isValidJSONObject(object),
+          let data = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]),
+          let text = String(data: data, encoding: .utf8) else { return "{}\n" }
+    return text + "\n"
+}
+
+func collectDiagnosticSystemInfo() -> [String: Any] {
+    var info: [String: Any] = [:]
+    let swVers = runTool("/usr/bin/sw_vers", []).1
+    for line in swVers.split(separator: "\n") {
+        let parts = line.split(separator: ":", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+        if parts.count == 2 {
+            if parts[0] == "ProductName" { info["macos_name"] = parts[1] }
+            else if parts[0] == "ProductVersion" { info["macos_version"] = parts[1] }
+            else if parts[0] == "BuildVersion" { info["macos_build"] = parts[1] }
+        }
+    }
+    if info["macos_version"] == nil { info["macos_version"] = ProcessInfo.processInfo.operatingSystemVersionString }
+    let sysctlKeys: [(String, String)] = [
+        ("machdep.cpu.brand_string", "cpu_brand"),
+        ("hw.model", "hw_model"),
+        ("hw.machine", "hw_machine"),
+        ("hw.ncpu", "cpu_count"),
+        ("hw.memsize", "memory_bytes"),
+        ("kern.osversion", "kernel_osversion"),
+    ]
+    for (key, name) in sysctlKeys {
+        let value = runTool("/usr/sbin/sysctl", ["-n", key]).1.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !value.isEmpty { info[name] = value }
+    }
+    if let bytes = info["memory_bytes"] as? String, let memory = UInt64(bytes) {
+        info["memory_gb"] = String(format: "%.1f", Double(memory) / 1_073_741_824.0)
+    }
+    info["architecture"] = ProcessInfo.processInfo.machineArchitecture
+    info["processor_count"] = ProcessInfo.processInfo.processorCount
+    info["physical_memory_bytes"] = String(ProcessInfo.processInfo.physicalMemory)
+    return info
+}
+
+func readTextSanitized(_ url: URL, maxBytes: Int = 8 * 1024 * 1024) -> String? {
+    guard let data = try? Data(contentsOf: url) else { return nil }
+    let suffix = data.count > maxBytes ? "\n[diagnostic export truncated at \(maxBytes) bytes]\n" : ""
+    let slice = data.count > maxBytes ? data.prefix(maxBytes) : data
+    let text = String(data: Data(slice), encoding: .utf8) ?? String(decoding: slice, as: UTF8.self)
+    return sanitizeDiagnosticText(text) + suffix
+}
+
+func writeDiagnosticsArchive(to destination: URL, runner: ConversionRunner, gamePath: String?, validation: [String]) throws {
+    let fm = FileManager.default
+    let isZip = destination.pathExtension.lowercased() == "zip"
+    let root = isZip ? fm.temporaryDirectory.appendingPathComponent("MacTech8-Diagnostics-\(UUID().uuidString)") : destination
+    if entryExists(root) { try fm.removeItem(at: root) }
+    try fm.createDirectory(at: root, withIntermediateDirectories: true)
+    defer {
+        if isZip { try? fm.removeItem(at: root) }
+    }
+
+    let info = Bundle.main.infoDictionary
+    let converterVersion = (info?["CFBundleShortVersionString"] as? String) ?? "1.4"
+    let converterBuild = (info?["CFBundleVersion"] as? String) ?? "5"
+    let system = collectDiagnosticSystemInfo()
+    let env = sanitizedDiagnosticEnvironment()
+    let validationLines = (validation.isEmpty ? collectValidationLines(gamePath: gamePath ?? "").lines : validation)
+        .map { sanitizeDiagnosticText($0) }
+    var frameworkInfo: [String: Any] = [:]
+    do {
+        let bundled = runner.resolvedBundledFramework()
+        let (manifest, _, manifestSHA) = try readFrameworkManifest(from: bundled)
+        frameworkInfo = [
+            "embedded_build_identifier": manifest.framework_build_identifier,
+            "embedded_source_revision": manifest.framework_source_revision,
+            "embedded_source_describe": manifest.framework_source_describe,
+            "embedded_source_dirty": manifest.framework_source_dirty,
+            "embedded_resource_tree_sha256": manifest.resource_tree_sha256,
+            "embedded_manifest_sha256": manifestSHA,
+            "embedded_converter_version": manifest.converter_version,
+            "embedded_converter_build": manifest.converter_build,
+        ]
+        if let manifestData = try? Data(contentsOf: bundled.appendingPathComponent(frameworkManifestFilename)) {
+            try? manifestData.write(to: root.appendingPathComponent("framework-manifest.json"))
+        }
+        let installedErrors = validateFrameworkDirectory(runner.frameworkDir,
+            expectedManifestData: try? Data(contentsOf: bundled.appendingPathComponent(frameworkManifestFilename)),
+            expectedManifest: manifest)
+        frameworkInfo["workspace_framework_valid"] = installedErrors.isEmpty
+        if !installedErrors.isEmpty { frameworkInfo["workspace_framework_errors"] = installedErrors.map { sanitizeDiagnosticText($0) } }
+    } catch {
+        frameworkInfo["error"] = sanitizeDiagnosticText(error.localizedDescription)
+    }
+
+    // Capture logs and status files only (text/logs/json; never shaders/binaries).
+    var captureFilesCopied: [String] = []
+    let logsDir = runner.projectDir.appendingPathComponent("build/logs")
+    if let enumerator = fm.enumerator(at: logsDir, includingPropertiesForKeys: [.isRegularFileKey]) {
+        for case let file as URL in enumerator {
+            let rel = file.path.hasPrefix(logsDir.path + "/") ? String(file.path.dropFirst(logsDir.path.count + 1)) : file.lastPathComponent
+            let name = file.lastPathComponent
+            let ext = file.pathExtension.lowercased()
+            let allowedExt = ["log", "json", "txt"].contains(ext)
+            let relevant = name.hasPrefix("capture") || rel.hasPrefix("capture-archive/") || rel.hasPrefix("capture-archive\\")
+            guard allowedExt, relevant, let text = readTextSanitized(file) else { continue }
+            let out = root.appendingPathComponent("capture-logs").appendingPathComponent(rel)
+            try fm.createDirectory(at: out.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try text.write(to: out, atomically: true, encoding: .utf8)
+            captureFilesCopied.append(rel)
+        }
+    }
+
+    // Relevant recent crash reports (never unrelated user crash data).
+    var crashNames: [String] = []
+    let crashDir = ProcessInfo.processInfo.environment["MT8_DIAGNOSTICS_CRASH_DIR"].map { URL(fileURLWithPath: $0) }
+        ?? fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/DiagnosticReports")
+    if let items = try? fm.contentsOfDirectory(at: crashDir, includingPropertiesForKeys: [.contentModificationDateKey]) {
+        let keywords = ["doom", "mactech", "mac tech 8", "converter", "steam_osx"]
+        let candidates = items.filter { item in
+            let ext = item.pathExtension.lowercased()
+            guard ext == "ips" || ext == "crash" else { return false }
+            let lower = item.lastPathComponent.lowercased()
+            return keywords.contains(where: { lower.contains($0) })
+        }.sorted { a, b in
+            let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date.distantPast
+            let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date.distantPast
+            return da > db
+        }.prefix(10)
+        for item in candidates {
+            guard let text = readTextSanitized(item, maxBytes: 4 * 1024 * 1024) else { continue }
+            let outDir = root.appendingPathComponent("crash-reports")
+            try fm.createDirectory(at: outDir, withIntermediateDirectories: true)
+            try text.write(to: outDir.appendingPathComponent(item.lastPathComponent), atomically: true, encoding: .utf8)
+            crashNames.append(item.lastPathComponent)
+        }
+    }
+
+    var spvCount = 0
+    let captureDir = runner.projectDir.appendingPathComponent("build/shader-capture")
+    if let enumerator = fm.enumerator(at: captureDir, includingPropertiesForKeys: [.isRegularFileKey]) {
+        for case let file as URL in enumerator where file.pathExtension.lowercased() == "spv" { spvCount += 1 }
+    }
+    var captureSummaryCounts: Any = NSNull()
+    let captureSummaryURL = logsDir.appendingPathComponent("capture-summary.json")
+    if let data = try? Data(contentsOf: captureSummaryURL),
+       let summaryObj = try? JSONSerialization.jsonObject(with: data) {
+        let obj = summaryObj as? [String: Any]
+        captureSummaryCounts = [
+            "outcome": obj?["outcome"] as? String ?? "",
+            "attempts": (obj?["attempts"] as? [Any])?.count ?? 0,
+            "final_shader_modules": obj?["final_shader_modules"] as? Int ?? 0,
+            "failure_category": obj?["failure_category"] as? String ?? "",
+        ]
+    }
+
+    let summary: [String: Any] = [
+        "schema_version": 1,
+        "exported_at": ISO8601DateFormatter().string(from: Date()),
+        "system": system,
+        "converter": [
+            "bundle_identifier": info?["CFBundleIdentifier"] as? String ?? "org.mactech8.converter",
+            "version": converterVersion,
+            "build": converterBuild,
+        ],
+        "framework": frameworkInfo,
+        "dependency_validation": validationLines,
+        "validation_ok": !validationLines.contains(where: { $0.hasPrefix("ERR ") }),
+        "shader_capture": [
+            "captured_spirv_file_count": spvCount,
+            "capture_summary": captureSummaryCounts,
+        ],
+        "capture_logs_copied": captureFilesCopied.filter { $0.hasPrefix("capture") || $0.contains("/") }.sorted(),
+        "crash_reports": crashNames,
+        "sanitized_environment_file": "environment.json",
+        "exclusions": [
+            "credentials and authentication tokens",
+            "game binaries and installed game files",
+            "captured SPIR-V shaders and guest AOT libraries",
+            "unrelated personal files and unrelated crash reports",
+        ],
+    ]
+    try jsonText(summary).write(to: root.appendingPathComponent("summary.json"), atomically: true, encoding: .utf8)
+    try jsonText(env).write(to: root.appendingPathComponent("environment.json"), atomically: true, encoding: .utf8)
+    try (validationLines.joined(separator: "\n") + "\n").write(to: root.appendingPathComponent("dependency-validation.txt"), atomically: true, encoding: .utf8)
+    try jsonText(["captured_spirv_file_count": spvCount, "capture_summary": captureSummaryCounts])
+        .write(to: root.appendingPathComponent("capture-shader-counts.json"), atomically: true, encoding: .utf8)
+    let systemText = system.map { "\($0.key): \($0.value)" }.sorted().joined(separator: "\n") + "\n"
+    try systemText.write(to: root.appendingPathComponent("system-info.txt"), atomically: true, encoding: .utf8)
+
+    if isZip {
+        if entryExists(destination) { try fm.removeItem(at: destination) }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        process.arguments = ["-c", "-k", "--norsrc", "--noqtn", "--keepParent", root.path, destination.path]
+        try process.run()
+        process.waitUntilExit()
+        if process.terminationStatus != 0 {
+            throw ConverterError.framework("Could not create diagnostic archive (ditto exit \(process.terminationStatus)).")
+        }
+    }
+}
+
 // MARK: - UI model
 
 final class ConverterModel: ObservableObject {
@@ -277,36 +857,13 @@ final class ConverterModel: ObservableObject {
         }
     }
 
+    @Published var exportingDiagnostics = false
+
     func refreshValidation() {
-        let fm = FileManager.default
-        var lines: [String] = []
-        var ok = true
-        let arm = ProcessInfo.processInfo.machineArchitecture == "arm64"
-        lines.append((arm ? "OK  " : "ERR ") + "Apple Silicon (arm64) Mac")
-        if !arm { ok = false }
-        let (metalStatus, _) = runTool("/usr/bin/xcrun", ["--sdk", "macosx", "metal", "--version"])
-        lines.append((metalStatus == 0 ? "OK  " : "ERR ") + "Xcode Metal compiler and macOS SDK")
-        if metalStatus != 0 { ok = false }
-        if let python = findPython() {
-            lines.append("OK  Python dependencies (capstone, lief) at \(python)")
-        } else {
-            lines.append("WARN Python dependencies missing; conversion will create .venv with pip (network needed)")
-        }
-        let gameURL = URL(fileURLWithPath: expandPath(gamePath))
-        let exe = gameURL.appendingPathComponent("DOOMTheDarkAges.exe")
-        let bink = gameURL.appendingPathComponent("bink2w64.dll")
-        if fm.fileExists(atPath: exe.path), sha256File(exe) == gameExeSHA,
-           fm.fileExists(atPath: bink.path), sha256File(bink) == binkSHA {
-            lines.append("OK  Supported DOOM: The Dark Ages image and bink2w64.dll verified")
-        } else {
-            lines.append("ERR Game folder must contain the supported DOOMTheDarkAges.exe and bink2w64.dll")
-            ok = false
-        }
-        let steamRunning = NSWorkspace.shared.runningApplications.contains { ($0.bundleIdentifier ?? "").lowercased().contains("steam") }
-        lines.append((steamRunning ? "OK  " : "WARN ") + "Steam client running (required for ownership and online sign-in at launch)")
+        let result = collectValidationLines(gamePath: gamePath)
         DispatchQueue.main.async {
-            self.validation = lines
-            self.validationOK = ok
+            self.validation = result.lines
+            self.validationOK = result.ok
         }
     }
 
@@ -388,6 +945,35 @@ final class ConverterModel: ObservableObject {
             NSWorkspace.shared.activateFileViewerSelecting([app])
         }
     }
+
+    func exportDiagnostics() {
+        guard !running, !exportingDiagnostics else { return }
+        let panel = NSSavePanel()
+        let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+        panel.nameFieldStringValue = "MacTech8-Diagnostics-\(stamp).zip"
+        panel.allowedContentTypes = [.zip]
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        exportingDiagnostics = true
+        status = "Exporting diagnostics..."
+        let game = gamePath
+        let validationLines = validation
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                try writeDiagnosticsArchive(to: url, runner: self.runner, gamePath: game, validation: validationLines)
+                DispatchQueue.main.async {
+                    self.exportingDiagnostics = false
+                    self.status = "Diagnostics exported to \(url.path)"
+                    self.appendLog("Diagnostics archive: \(url.path)")
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.exportingDiagnostics = false
+                    self.errorMessage = "Diagnostics export failed: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
 }
 
 extension ProcessInfo {
@@ -453,6 +1039,7 @@ struct ContentView: View {
                 Spacer()
                 Button("Launch Game") { model.launch() }.disabled(!model.appReady || model.running)
                 Button("Reveal App") { model.revealApp() }.disabled(!model.appReady)
+                Button("Export Diagnostics...") { model.exportDiagnostics() }.disabled(model.running || model.exportingDiagnostics)
             }
             Text(model.status).font(.callout).foregroundStyle(.secondary)
             if let error = model.errorMessage {
@@ -503,7 +1090,10 @@ func runHeadless(_ args: [String]) -> Int32 {
     var gamePath = detectGameDirectory()?.path ?? ""
     var workPath = ""
     var renderer = "native"
-    var clean = true
+    var clean = false
+    var prepareOnly = false
+    var bundledFrameworkPath = ""
+    var exportPath = ""
     var i = 0
     while i < args.count {
         switch args[i] {
@@ -511,17 +1101,44 @@ func runHeadless(_ args: [String]) -> Int32 {
         case "--work": if i + 1 < args.count { workPath = args[i + 1]; i += 1 }
         case "--renderer": if i + 1 < args.count { renderer = args[i + 1]; i += 1 }
         case "--reuse": clean = false
+        case "--clean": clean = true
+        case "--prepare-only": prepareOnly = true
+        case "--bundled-framework": if i + 1 < args.count { bundledFrameworkPath = args[i + 1]; i += 1 }
+        case "--export-diagnostics": if i + 1 < args.count { exportPath = args[i + 1]; i += 1 }
         default: break
         }
         i += 1
+    }
+    let workRoot = workPath.isEmpty ? nil : URL(fileURLWithPath: workPath)
+    let bundledFramework = bundledFrameworkPath.isEmpty ? nil : URL(fileURLWithPath: bundledFrameworkPath)
+    let runner = ConversionRunner(workRoot: workRoot, bundledFramework: bundledFramework)
+    if !exportPath.isEmpty {
+        let lines = collectValidationLines(gamePath: gamePath).lines
+        do {
+            try writeDiagnosticsArchive(to: URL(fileURLWithPath: exportPath), runner: runner,
+                                  gamePath: gamePath.isEmpty ? nil : gamePath, validation: lines)
+            print("DIAGNOSTICS=\(exportPath)")
+            return 0
+        } catch {
+            fputs("error: \(error.localizedDescription)\n", stderr)
+            return 1
+        }
+    }
+    if prepareOnly {
+        do {
+            try runner.prepareWorkDirectory(clean: clean)
+            print("WORKSPACE_READY framework=\(runner.frameworkBuildIdentifier ?? "unknown") invalidated=\(runner.lastWorkspaceInvalidated ? 1 : 0)")
+            return 0
+        } catch {
+            fputs("error: \(error.localizedDescription)\n", stderr)
+            return 1
+        }
     }
     guard !gamePath.isEmpty else {
         fputs("error: no game folder (use --game PATH)\n", stderr)
         return 2
     }
     _ = renderer   // the converted app always defaults to Native Metal 4; renderer selection is used by Launch Game
-    let workRoot = workPath.isEmpty ? nil : URL(fileURLWithPath: workPath)
-    let runner = ConversionRunner(workRoot: workRoot)
     do { try runner.prepareWorkDirectory(clean: clean) } catch {
         fputs("error: \(error.localizedDescription)\n", stderr)
         return 1

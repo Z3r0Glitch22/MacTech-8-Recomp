@@ -3,6 +3,8 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/.." && pwd)"
+CONVERTER_VERSION="1.4.1"
+CONVERTER_BUILD="6"
 DIST="$HERE/dist"
 APP="$DIST/Mac Tech 8 Converter.app"
 CONTENTS="$APP/Contents"
@@ -34,18 +36,22 @@ rm -rf "$FW/third_party/dxvk" "$FW/third_party/ffmpeg" "$FW/third_party/dxmt" "$
        "$FW/third_party/spirv-cross" "$FW/third_party/imgui" "$FW/third_party/mimalloc"
 chmod +x "$FW/tools/spirv_cross_metal4rt" "$FW/profiles/doom-the-dark-ages/scripts/"*.sh "$FW/profiles/doom-the-dark-ages/scripts/"*.py
 
+echo "==> Writing embedded framework version manifest"
+/usr/bin/python3 "$HERE/make_framework_manifest.py" --framework "$FW" --repo "$REPO" \
+    --converter-version "$CONVERTER_VERSION" --converter-build "$CONVERTER_BUILD"
+
 echo "==> Writing Info.plist and icon"
-/usr/bin/python3 - "$CONTENTS" "$REPO/tools/studio/icon.png" <<'PY'
+/usr/bin/python3 - "$CONTENTS" "$REPO/tools/studio/icon.png" "$CONVERTER_VERSION" "$CONVERTER_BUILD" <<'PY'
 import os, plistlib, subprocess, sys, tempfile
-contents, icon_png = sys.argv[1], sys.argv[2]
+contents, icon_png, converter_version, converter_build = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 info = {
     "CFBundleName": "Mac Tech 8 Converter",
     "CFBundleDisplayName": "Mac Tech 8 Converter",
     "CFBundleIdentifier": "org.mactech8.converter",
     "CFBundleExecutable": "MacTech8Converter",
     "CFBundlePackageType": "APPL",
-    "CFBundleShortVersionString": "1.4",
-    "CFBundleVersion": "5",
+    "CFBundleShortVersionString": converter_version,
+    "CFBundleVersion": converter_build,
     "LSMinimumSystemVersion": "26.0",
     "LSApplicationCategoryType": "public.app-category.games",
     "NSHighResolutionCapable": True,

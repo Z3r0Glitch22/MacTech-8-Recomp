@@ -140,7 +140,7 @@ else
         if [ ! -d "$CAPTURE_DIR" ] || [ "$(find "$CAPTURE_DIR" -maxdepth 1 -name '*.spv' 2>/dev/null | wc -l | tr -d ' ')" -lt 100 ]; then
             step 6 "Capturing SPIR-V shaders from your game (runs a local Vulkan capture pass)"
             "$PYTHON" scripts/capture_shaders.py --framework "$FW" --game "$GAME" --output "$CAPTURE_DIR" --moltenvk "$ROOT/vendor/libMoltenVK.1.4.3.dylib" \
-                || die "Shader capture failed; see build/logs/capture.log"
+                || die "Shader capture failed; see build/logs/capture.log, build/logs/capture-summary.json and build/logs/capture-attempt-*-status.json"
         fi
     else
         CAPTURE_DIR="$MT8_SHADER_CAPTURE_DIR"

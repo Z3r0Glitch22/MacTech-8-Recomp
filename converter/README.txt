@@ -1,11 +1,14 @@
-Mac Tech 8 Converter 1.4
-=======================
+Mac Tech 8 Converter 1.4.1
+=========================
 
 Mac Tech 8 Converter turns your legitimately owned DOOM: The Dark Ages installation (Steam build 27066359)
 into a native Apple Silicon (arm64) macOS application. It embeds the Recomp-Framework runtime, the preserved
 native Metal 4 guest renderer, the AVX/EVEX static recompiler, the guest shader converter and the Bink video
 translation rules. Nothing from the game is uploaded or included in this package: translation happens locally
-from your installation. Version 1.4 adds native HDR/EDR presentation, native MetalFX frame
+from your installation. Version 1.4.1 is a hotfix on top of 1.4 focused on converter and capture reliability:
+capture preflight validation, per-attempt diagnostics and classified retries, embedded framework manifest and
+safe workspace upgrades, generated-cache invalidation, and sanitized diagnostics export. The Native Metal 4
+renderer is unchanged from 1.4. Version 1.4 adds native HDR/EDR presentation, native MetalFX frame
 interpolation, optional low-latency scheduling, expanded Sony/trackpad haptics, the P18
 streaming/memory optimizations and the Steam UserStats/armory fix.
 
@@ -26,7 +29,9 @@ Quick start
    Steam DRM payload image from your installation, compiles the native ARM64 app, runs a local Vulkan shader
    capture pass, converts the captured SPIR-V into the Metal 4 guest AOT shader library (with a refined
    ssbo_writes.txt computed from the SPIR-V plus a conservative ssbo.txt fallback), and packages the app.
-6. When conversion completes, click Launch Game. The converted app is also kept at:
+6. If conversion fails, use "Export Diagnostics..." to save a sanitized .zip containing system/framework versions,
+   dependency validation, capture attempt logs/statuses and shader counts (no game binaries, shaders or credentials).
+7. When conversion completes, click Launch Game. The converted app is also kept at:
    ~/Library/Application Support/MacTech8/Converter/DoomTheDarkAges-Recomp/build/DOOM The Dark Ages.app
    The generated app also contains "Mac Tech 8 Controller Diagnostics.app" under Contents/Helpers for checking
    controller capabilities, raw IOHID/GameController detection, independent left/right motors and
